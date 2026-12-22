@@ -1,6 +1,6 @@
 import { GAME_THEMES, GRID_HEIGHT, GRID_WIDTH } from '../../shared/constants';
 import { GridCell } from '../../shared/types';
-import { BombermanStore } from '../types';
+import { createStore } from '../core/store';
 import { Game } from '../core/game';
 import { AiController } from '../core/ai';
 import { sortPathOptions } from '../core/pathfinding';
@@ -9,7 +9,7 @@ import { clearPlayerSpawnAreas, Player } from '../entities/player';
 import { Explosion } from '../entities/explosion';
 import { Bomb } from '../entities/bomb';
 import { Item, ITEM_TYPE_WEIGHTS } from '../entities/item';
-import { Direction, ItemType, PlayerId, Position, RoutePreference } from '../types';
+import { BombermanStore, Direction, ItemType, PlayerId, Position, RoutePreference } from '../types';
 
 const TEST_LEVELS: GridCell['level'][] = ['NONE', 'FIRST_QUARTILE', 'SECOND_QUARTILE', 'THIRD_QUARTILE', 'FOURTH_QUARTILE'];
 
@@ -19,32 +19,8 @@ const createCell = (commitsCount: number, level: GridCell['level'] = commitsCoun
 	color: GAME_THEMES.github.intensityColors[TEST_LEVELS.indexOf(level)]
 });
 
-const createStore = (): BombermanStore => ({
-	frameCount: 0,
-	gameInterval: 0,
-	contributions: [],
-	grid: [],
-	monthLabels: [],
-	nextBombId: 0,
-	nextItemId: 0,
-	players: [],
-	bombs: [],
-	activeExplosions: [],
-	items: [],
-	gameHistory: [],
-	initialColors: [],
-	cellEvents: [],
-	explosionEvents: [],
-	config: {
-		platform: 'github',
-		username: '',
-		gameTheme: 'github',
-		githubSettings: { accessToken: '' },
-		svgCallback: () => {},
-		gameOverCallback: () => {},
-		pointsIncreasedCallback: () => {}
-	}
-});
+// The fixed training opponent makes deterministic decisions in close combat.
+const ruleBot = (store: BombermanStore) => new AiController(store, store.players[0], null);
 
 const createFilledGrid = () => Array.from({ length: GRID_WIDTH }, () => Array.from({ length: GRID_HEIGHT }, () => createCell(1)));
 const createEmptyGrid = () => Array.from({ length: GRID_WIDTH }, () => Array.from({ length: GRID_HEIGHT }, () => createCell(0)));
@@ -176,7 +152,7 @@ describe('Bomberman spawn handling', () => {
 	});
 });
 
-describe('Bomberman movement AI', () => {
+describe('Bomberman rule-based movement', () => {
 	it('escapes an enemy fuse before chasing an item and avoids active enemy fire', () => {
 		const store = createStore();
 		store.grid = createEmptyGrid();
@@ -186,7 +162,7 @@ describe('Bomberman movement AI', () => {
 		store.activeExplosions = [createExplosion({ ownerId: 2, affectedCells: [{ x: 1, y: 0 }] })];
 		store.items = [createItem({ x: 2, y: 1 })];
 
-		new AiController(store, player).movePlayer(true);
+		ruleBot(store).movePlayer(true);
 
 		expect(player).toMatchObject({ x: 1, y: 2, bombsPlaced: 0 });
 	});
@@ -200,7 +176,7 @@ describe('Bomberman movement AI', () => {
 		store.bombs = [enemy];
 		store.grid[3][0] = createCell(1);
 		store.config.pointsIncreasedCallback = jest.fn();
-		const ai = new AiController(store, player);
+		const ai = ruleBot(store);
 
 		expect(ai.shouldPlaceBomb()).toBe(false);
 		enemy.timer = 3;
@@ -222,7 +198,7 @@ describe('Bomberman movement AI', () => {
 		const bomb = new Bomb(0, 2, 1, 1, 1, 1, false, 'right', 1);
 		store.bombs = [bomb];
 
-		new AiController(store, player).movePlayer();
+		ruleBot(store).movePlayer();
 
 		expect(player).toMatchObject({ x: 3, y: 0 });
 		expect(bomb).toMatchObject({ x: 1, y: 1, timer: 1, kickMoveCooldown: 1 });
@@ -235,7 +211,7 @@ describe('Bomberman movement AI', () => {
 		store.players = [player, createPlayer({ id: 2, x: 4, y: 0 })];
 		store.bombs = [new Bomb(0, 2, 2, 1, 1, 1)];
 
-		new AiController(store, player).movePlayer();
+		ruleBot(store).movePlayer();
 
 		expect(player).toMatchObject({ x: 0, y: 0 });
 	});
@@ -247,7 +223,7 @@ describe('Bomberman movement AI', () => {
 		store.players = [player, createPlayer({ id: 2, x: 4, y: 0 })];
 		store.items = [createItem({ type: 'bomb-kick', x: 1, y: 0 }), createItem({ id: 1, type: 'speed', x: 0, y: 1 })];
 
-		new AiController(store, player).movePlayer(true);
+		ruleBot(store).movePlayer(true);
 
 		expect(player).toMatchObject({ x: 0, y: 1 });
 	});
@@ -258,7 +234,7 @@ describe('Bomberman movement AI', () => {
 		const player = createPlayer({ x: 2, y: 2 });
 		store.players = [player, createPlayer({ id: 2, x: 2, y: 1 })];
 
-		new AiController(store, player).movePlayer(true);
+		ruleBot(store).movePlayer(true);
 
 		expect(store.bombs).toHaveLength(1);
 		expect(store.bombs[0]).toMatchObject({ x: 2, y: 2 });
@@ -279,8 +255,8 @@ describe('Bomberman movement AI', () => {
 		const horizontalStore = createChaseStore('horizontal-first');
 		const verticalStore = createChaseStore('vertical-first');
 
-		new AiController(horizontalStore, horizontalStore.players[0]).movePlayer();
-		new AiController(verticalStore, verticalStore.players[0]).movePlayer();
+		ruleBot(horizontalStore).movePlayer();
+		ruleBot(verticalStore).movePlayer();
 
 		expect(horizontalStore.players[0]).toMatchObject({ x: 1, y: 0, direction: 'right' });
 		expect(verticalStore.players[0]).toMatchObject({ x: 0, y: 1, direction: 'down' });
@@ -357,7 +333,7 @@ describe('Bomberman explosion handling', () => {
 			})
 		];
 
-		new AiController(store, store.players[0]).movePlayer();
+		ruleBot(store).movePlayer();
 
 		expect(store.players[0]).not.toMatchObject({ x: 1, y: 0 });
 		expect(store.players[0].alive).toBe(true);
@@ -376,7 +352,7 @@ describe('Bomberman explosion handling', () => {
 			})
 		];
 
-		new AiController(store, store.players[0]).movePlayer();
+		ruleBot(store).movePlayer();
 
 		expect(store.players[0]).not.toMatchObject({ x: 1, y: 0 });
 		expect(store.players[0].alive).toBe(true);
@@ -388,7 +364,7 @@ describe('Bomberman explosion handling', () => {
 		store.grid[1][1] = createCell(1);
 		store.players = [createPlayer({ id: 1, x: 1, y: 0, direction: 'right' }), createPlayer({ id: 2, x: 4, y: 0, direction: 'left' })];
 
-		const ai = new AiController(store, store.players[0]);
+		const ai = ruleBot(store);
 
 		expect(ai.shouldPlaceBomb()).toBe(true);
 		store.players[0].placeBomb(store);
@@ -403,12 +379,12 @@ describe('Bomberman explosion handling', () => {
 		store.grid[2][1] = createCell(1);
 		store.players = [createPlayer({ id: 1, x: 0, y: 0, direction: 'right' }), createPlayer({ id: 2, x: 4, y: 0, direction: 'left' })];
 
-		new AiController(store, store.players[0]).movePlayer();
-
+		const ai = ruleBot(store);
+		ai.movePlayer();
 		expect(store.players[0]).toMatchObject({ x: 0, y: 1, direction: 'down' });
-		new AiController(store, store.players[0]).movePlayer();
+		ai.movePlayer();
 		expect(store.players[0]).toMatchObject({ x: 1, y: 1, direction: 'right' });
-		expect(new AiController(store, store.players[0]).shouldPlaceBomb()).toBe(true);
+		expect(ai.shouldPlaceBomb()).toBe(true);
 	});
 
 	it('prioritizes high drop chance contribution cells when hunting for items', () => {
@@ -420,14 +396,8 @@ describe('Bomberman explosion handling', () => {
 		store.grid[highChanceCell.x][highChanceCell.y] = createCell(8, 'FOURTH_QUARTILE');
 		store.players = [createPlayer({ id: 1, x: 0, y: 0, direction: 'right' }), createPlayer({ id: 2, x: 8, y: 0, direction: 'left' })];
 
-		for (let move = 0; move < 8 && store.bombs.length === 0; move++) {
-			const ai = new AiController(store, store.players[0]);
-			if (store.players[0].canPlaceBomb(store) && ai.shouldPlaceBomb()) {
-				store.players[0].placeBomb(store);
-			} else {
-				ai.movePlayer();
-			}
-		}
+		const ai = ruleBot(store);
+		for (let move = 0; move < 8 && store.bombs.length === 0; move++) ai.movePlayer(true);
 
 		expect(store.bombs).toHaveLength(1);
 		expect(store.bombs[0].getBlastCells(store)).toEqual(expect.arrayContaining([highChanceCell]));
@@ -441,7 +411,7 @@ describe('Bomberman explosion handling', () => {
 		store.grid[0][1] = createCell(1);
 		store.players = [createPlayer({ id: 1, x: 0, y: 0, direction: 'right' }), createPlayer({ id: 2, x: 4, y: 0, direction: 'left' })];
 
-		const ai = new AiController(store, store.players[0]);
+		const ai = ruleBot(store);
 
 		expect(ai.shouldPlaceBomb()).toBe(false);
 	});
@@ -538,7 +508,7 @@ describe('Bomberman explosion handling', () => {
 		store.bombs = [new Bomb(0, 2, 1, 0, 1)];
 
 		Item.collectVisibleAt(store, store.players[0]);
-		new AiController(store, store.players[0]).movePlayer();
+		ruleBot(store).movePlayer();
 
 		expect(store.items[0]).toMatchObject({ collected: true });
 		expect(store.players[0]).toMatchObject({ x: 1, y: 0, direction: 'right', canKickBombs: true });
@@ -588,7 +558,7 @@ describe('Bomberman explosion handling', () => {
 			createPlayer({ id: 2, x: GRID_WIDTH - 2, y: 0, direction: 'left' })
 		];
 
-		const ai = new AiController(store, store.players[0]);
+		const ai = ruleBot(store);
 		expect(ai.shouldPlaceBomb()).toBe(false);
 
 		store.players[0].placeBomb(store);
@@ -611,7 +581,7 @@ describe('Bomberman explosion handling', () => {
 		];
 		store.bombs = [new Bomb(0, 1, 0, 0, 2)];
 
-		new AiController(store, store.players[0]).movePlayer();
+		ruleBot(store).movePlayer();
 
 		expect(store.bombs[0]).toMatchObject({ x: 0, y: 0, kickDirection: undefined });
 	});
@@ -627,7 +597,7 @@ describe('Bomberman explosion handling', () => {
 		];
 		store.bombs = [new Bomb(0, 1, 1, 0, 2)];
 
-		new AiController(store, store.players[0]).movePlayer();
+		ruleBot(store).movePlayer();
 
 		expect(store.players[0]).toMatchObject({ x: 0, y: 0 });
 		expect(store.bombs[0]).toMatchObject({ x: 1, y: 0, kickDirection: undefined });
@@ -714,7 +684,7 @@ describe('Bomberman explosion handling', () => {
 		store.items = [createItem({ type: 'blast-range', x: 0, y: 1 })];
 		store.players = [createPlayer({ id: 1, x: 0, y: 0, direction: 'right' }), createPlayer({ id: 2, x: 2, y: 0, direction: 'left' })];
 
-		const ai = new AiController(store, store.players[0]);
+		const ai = ruleBot(store);
 		expect(ai.shouldPlaceBomb()).toBe(false);
 
 		ai.movePlayer();

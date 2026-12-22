@@ -1,7 +1,9 @@
 import { BombermanStore, PlayerModel, Position } from '../types';
+import { chooseDuelAction, DUEL_DISTANCE, DuelWeights } from '../ai/duel';
+import { duelWeights } from '../ai/weights';
 import { Bomb } from '../entities/bomb';
 import { cellIndex, getAdjacentPositions, isContributionCell, manhattan, samePosition } from './board';
-import { AI_SCORE, ITEM_DROP_CHANCE_BY_LEVEL } from './constants';
+import { AI_SCORE, BOMB_FUSE_FRAMES, ITEM_DROP_CHANCE_BY_LEVEL, MAX_FRAMES } from './constants';
 import { copyBomb, forecastHazards } from './hazards';
 import { GameState } from './state';
 import {
@@ -27,9 +29,11 @@ const blocksBesidePath = (store: BombermanStore, path: Route) => {
 };
 
 export class AiController {
+	// Only offline matches pass null for the rule-based opponent.
 	constructor(
 		private readonly store: BombermanStore,
-		private readonly player: PlayerModel
+		readonly player: PlayerModel,
+		private readonly weights: DuelWeights | null = duelWeights
 	) {}
 
 	shouldPlaceBomb() {
@@ -47,19 +51,34 @@ export class AiController {
 	}
 
 	private plan(allowPlant = true): Action {
-		const { store, player } = this;
-		const opponent = GameState.from(store).aliveOpponentOf(player.id);
+		const { store, player, weights } = this;
+		const state = GameState.from(store);
+		const opponent = state.aliveOpponentOf(player.id);
 		if (opponent && player.canKickBombs && store.bombs.length) {
 			const kick = this.findKick(opponent);
 			if (kick) return { step: kick };
 		}
 		const danger = forecastHazards(store);
+		const distance = opponent ? manhattan(player, opponent) : 0;
+		if (weights && opponent && distance <= DUEL_DISTANCE) {
+			return chooseDuelAction(store, player, opponent, danger, allowPlant, weights);
+		}
 		const hasBomb = player.canPlaceBomb(store);
 		const canPlant = allowPlant && hasBomb;
-		// A counterattack in a blast lane is only viable if the combined chain still has an exit.
-		if (canPlant && opponent && player.bombWouldHitOpponent(store) && !player.previewBomb.wouldHitVisibleItem(store)) {
-			const step = escapeAfterPlanting(store, player, player);
-			if (step) return { step, plant: true };
+		// With less than one fuse per remaining square, prioritize opening a path over collecting items.
+		const urgent = weights !== null && distance * BOMB_FUSE_FRAMES > MAX_FRAMES - store.frameCount;
+		if (canPlant && opponent) {
+			const bomb = player.previewBomb;
+			// One follow-up bomb clears a path without forcing repeated retreats.
+			const chain =
+				urgent &&
+				danger[cellIndex(player)] > 1 &&
+				state.activeBombsOwnedBy(player.id).length === 1 &&
+				bomb.wouldHitContribution(store);
+			if ((chain || bomb.wouldHitOpponent(store)) && !bomb.wouldHitVisibleItem(store)) {
+				const step = escapeAfterPlanting(store, player, player);
+				if (step) return { step, plant: true };
+			}
 		}
 
 		if (danger[cellIndex(player)]) return { step: findEscapeStep(store, player, danger) };
@@ -75,7 +94,8 @@ export class AiController {
 		}
 		if (useful.size) {
 			const item = routes.find(({ position }) => useful.has(cellIndex(position)));
-			if (item && (!direct || item.distance < direct.distance)) return { step: item.firstStep };
+			if (item && (!urgent || item.distance <= DUEL_DISTANCE) && (!direct || item.distance < direct.distance))
+				return { step: item.firstStep };
 		}
 
 		if (direct && direct.distance <= 1) {
@@ -85,7 +105,7 @@ export class AiController {
 		}
 
 		if (hasBomb) {
-			const spot = this.findBombSpot(routes, opponent, direct, visible, danger);
+			const spot = this.findBombSpot(routes, opponent, direct, visible, danger, urgent);
 			if (spot?.route.firstStep) return { step: spot.route.firstStep };
 			if (spot) return canPlant ? { plant: true, step: spot.escape } : { step: null };
 		}
@@ -97,7 +117,14 @@ export class AiController {
 		return { step: chase.firstStep };
 	}
 
-	private findBombSpot(routes: Route[], opponent: PlayerModel, direct: Route | undefined, visible: Set<number>, danger: Int16Array) {
+	private findBombSpot(
+		routes: Route[],
+		opponent: PlayerModel,
+		direct: Route | undefined,
+		visible: Set<number>,
+		danger: Int16Array,
+		urgent: boolean
+	) {
 		const { store, player } = this;
 		if (direct && direct.distance <= player.blastRange + 1) return null;
 		const besidePath = direct && blocksBesidePath(store, direct);
@@ -122,8 +149,12 @@ export class AiController {
 				// Compare complete trips via the newly cleared cells, including the walk to the bomb site.
 				const onward = Math.min(...blocks.map((block) => manhattan(position, block) + costs[cellIndex(block)]));
 				if (distance + onward >= costs[cellIndex(player)]) continue;
-				score += onward + manhattan(position, opponent) * AI_SCORE.OPPONENT_DISTANCE_WEIGHT;
-				if (previous && firstStep && samePosition(firstStep, previous)) score += AI_SCORE.BACKTRACK_PENALTY;
+				if (urgent) {
+					score = distance + onward;
+				} else {
+					score += onward + manhattan(position, opponent) * AI_SCORE.OPPONENT_DISTANCE_WEIGHT;
+					if (previous && firstStep && samePosition(firstStep, previous)) score += AI_SCORE.BACKTRACK_PENALTY;
+				}
 			} else {
 				if (!blocks.some((block) => besidePath?.has(cellIndex(block)))) continue;
 				for (const block of blocks) {

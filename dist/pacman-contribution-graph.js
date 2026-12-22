@@ -1,5 +1,92 @@
 /******/ var __webpack_modules__ = ({
 
+/***/ "./src/bomberman/ai/duel.ts":
+/*!**********************************!*\
+  !*** ./src/bomberman/ai/duel.ts ***!
+  \**********************************/
+/***/ ((__unused_webpack_module, __webpack_exports__, __webpack_require__) => {
+
+__webpack_require__.r(__webpack_exports__);
+/* harmony export */ __webpack_require__.d(__webpack_exports__, {
+/* harmony export */   DUEL_DISTANCE: () => (/* binding */ DUEL_DISTANCE),
+/* harmony export */   chooseDuelAction: () => (/* binding */ chooseDuelAction)
+/* harmony export */ });
+/* harmony import */ var _core_board__WEBPACK_IMPORTED_MODULE_0__ = __webpack_require__(/*! ../core/board */ "./src/bomberman/core/board.ts");
+/* harmony import */ var _core_pathfinding__WEBPACK_IMPORTED_MODULE_1__ = __webpack_require__(/*! ../core/pathfinding */ "./src/bomberman/core/pathfinding.ts");
+/* harmony import */ var _entities_item__WEBPACK_IMPORTED_MODULE_2__ = __webpack_require__(/*! ../entities/item */ "./src/bomberman/entities/item.ts");
+
+
+
+const DUEL_DISTANCE = 4;
+// Gumbel-max samples a softmax policy without building a probability table.
+const noise = () => -Math.log(-Math.log(Math.max(Number.MIN_VALUE, Math.random())));
+function chooseDuelAction(store, player, opponent, danger, allowPlant, weights) {
+    // Planting and taking the first step of the checked escape route are one action.
+    if (allowPlant && player.canPlaceBomb(store)) {
+        const bomb = player.previewBomb;
+        const score = weights.plant + (bomb.wouldHitOpponent(store) ? weights.attack : 0);
+        if (score + noise() > noise() && !bomb.wouldHitVisibleItem(store)) {
+            const step = (0,_core_pathfinding__WEBPACK_IMPORTED_MODULE_1__.escapeAfterPlanting)(store, player, player);
+            if (step && !(0,_core_board__WEBPACK_IMPORTED_MODULE_0__.samePosition)(step, opponent))
+                return { step, plant: true };
+        }
+    }
+    if (danger[(0,_core_board__WEBPACK_IMPORTED_MODULE_0__.cellIndex)(player)])
+        return { step: (0,_core_pathfinding__WEBPACK_IMPORTED_MODULE_1__.findEscapeStep)(store, player, danger), plant: false };
+    const open = (cell) => (0,_core_board__WEBPACK_IMPORTED_MODULE_0__.isEmptyCell)(store, cell) && !(0,_core_board__WEBPACK_IMPORTED_MODULE_0__.samePosition)(cell, opponent);
+    const safe = (cell) => !danger[(0,_core_board__WEBPACK_IMPORTED_MODULE_0__.cellIndex)(cell)] && open(cell);
+    const previous = (0,_core_pathfinding__WEBPACK_IMPORTED_MODULE_1__.getPreviousPlayerPosition)(store, player.id);
+    let step = null;
+    let best = -Infinity;
+    for (const next of [player, ...(0,_core_board__WEBPACK_IMPORTED_MODULE_0__.getAdjacentPositions)(player)]) {
+        if (next !== player && !open(next))
+            continue;
+        // Only cross an enemy's blast lane with enough time to step back to this safe square.
+        const blast = danger[(0,_core_board__WEBPACK_IMPORTED_MODULE_0__.cellIndex)(next)];
+        if (blast && (blast <= 1 || player.isInOwnFutureBlast(store, next)))
+            continue;
+        let score = noise() - weights.approach * (0,_core_board__WEBPACK_IMPORTED_MODULE_0__.manhattan)(next, opponent);
+        if (next !== player)
+            score += weights.move;
+        if (next !== player && previous && (0,_core_board__WEBPACK_IMPORTED_MODULE_0__.samePosition)(next, previous))
+            score += weights.reverse;
+        if (_entities_item__WEBPACK_IMPORTED_MODULE_2__.Item.hasVisibleAt(store, next))
+            score += weights.item;
+        score += weights.exits * (0,_core_board__WEBPACK_IMPORTED_MODULE_0__.getAdjacentPositions)(next).filter(safe).length;
+        if (score > best) {
+            best = score;
+            step = next === player ? null : next;
+        }
+    }
+    return { step, plant: false };
+}
+
+
+/***/ }),
+
+/***/ "./src/bomberman/ai/weights.ts":
+/*!*************************************!*\
+  !*** ./src/bomberman/ai/weights.ts ***!
+  \*************************************/
+/***/ ((__unused_webpack_module, __webpack_exports__, __webpack_require__) => {
+
+__webpack_require__.r(__webpack_exports__);
+/* harmony export */ __webpack_require__.d(__webpack_exports__, {
+/* harmony export */   duelWeights: () => (/* binding */ duelWeights)
+/* harmony export */ });
+const duelWeights = {
+    approach: 4.355,
+    move: -3.628,
+    reverse: -2.343,
+    item: 6.291,
+    exits: -0.477,
+    plant: -1.786,
+    attack: 3.201
+};
+
+
+/***/ }),
+
 /***/ "./src/bomberman/core/ai.ts":
 /*!**********************************!*\
   !*** ./src/bomberman/core/ai.ts ***!
@@ -10,12 +97,16 @@ __webpack_require__.r(__webpack_exports__);
 /* harmony export */ __webpack_require__.d(__webpack_exports__, {
 /* harmony export */   AiController: () => (/* binding */ AiController)
 /* harmony export */ });
-/* harmony import */ var _entities_bomb__WEBPACK_IMPORTED_MODULE_0__ = __webpack_require__(/*! ../entities/bomb */ "./src/bomberman/entities/bomb.ts");
-/* harmony import */ var _board__WEBPACK_IMPORTED_MODULE_1__ = __webpack_require__(/*! ./board */ "./src/bomberman/core/board.ts");
-/* harmony import */ var _constants__WEBPACK_IMPORTED_MODULE_2__ = __webpack_require__(/*! ./constants */ "./src/bomberman/core/constants.ts");
-/* harmony import */ var _hazards__WEBPACK_IMPORTED_MODULE_3__ = __webpack_require__(/*! ./hazards */ "./src/bomberman/core/hazards.ts");
-/* harmony import */ var _state__WEBPACK_IMPORTED_MODULE_4__ = __webpack_require__(/*! ./state */ "./src/bomberman/core/state.ts");
-/* harmony import */ var _pathfinding__WEBPACK_IMPORTED_MODULE_5__ = __webpack_require__(/*! ./pathfinding */ "./src/bomberman/core/pathfinding.ts");
+/* harmony import */ var _ai_duel__WEBPACK_IMPORTED_MODULE_0__ = __webpack_require__(/*! ../ai/duel */ "./src/bomberman/ai/duel.ts");
+/* harmony import */ var _ai_weights__WEBPACK_IMPORTED_MODULE_1__ = __webpack_require__(/*! ../ai/weights */ "./src/bomberman/ai/weights.ts");
+/* harmony import */ var _entities_bomb__WEBPACK_IMPORTED_MODULE_2__ = __webpack_require__(/*! ../entities/bomb */ "./src/bomberman/entities/bomb.ts");
+/* harmony import */ var _board__WEBPACK_IMPORTED_MODULE_3__ = __webpack_require__(/*! ./board */ "./src/bomberman/core/board.ts");
+/* harmony import */ var _constants__WEBPACK_IMPORTED_MODULE_4__ = __webpack_require__(/*! ./constants */ "./src/bomberman/core/constants.ts");
+/* harmony import */ var _hazards__WEBPACK_IMPORTED_MODULE_5__ = __webpack_require__(/*! ./hazards */ "./src/bomberman/core/hazards.ts");
+/* harmony import */ var _state__WEBPACK_IMPORTED_MODULE_6__ = __webpack_require__(/*! ./state */ "./src/bomberman/core/state.ts");
+/* harmony import */ var _pathfinding__WEBPACK_IMPORTED_MODULE_7__ = __webpack_require__(/*! ./pathfinding */ "./src/bomberman/core/pathfinding.ts");
+
+
 
 
 
@@ -25,17 +116,19 @@ __webpack_require__.r(__webpack_exports__);
 const blocksBesidePath = (store, path) => {
     const blocks = new Set();
     for (let route = path; route; route = route.previous) {
-        for (const neighbor of (0,_board__WEBPACK_IMPORTED_MODULE_1__.getAdjacentPositions)(route.position)) {
-            if ((0,_board__WEBPACK_IMPORTED_MODULE_1__.isContributionCell)(store, neighbor))
-                blocks.add((0,_board__WEBPACK_IMPORTED_MODULE_1__.cellIndex)(neighbor));
+        for (const neighbor of (0,_board__WEBPACK_IMPORTED_MODULE_3__.getAdjacentPositions)(route.position)) {
+            if ((0,_board__WEBPACK_IMPORTED_MODULE_3__.isContributionCell)(store, neighbor))
+                blocks.add((0,_board__WEBPACK_IMPORTED_MODULE_3__.cellIndex)(neighbor));
         }
     }
     return blocks;
 };
 class AiController {
-    constructor(store, player) {
+    // Only offline matches pass null for the rule-based opponent.
+    constructor(store, player, weights = _ai_weights__WEBPACK_IMPORTED_MODULE_1__.duelWeights) {
         this.store = store;
         this.player = player;
+        this.weights = weights;
     }
     shouldPlaceBomb() {
         return Boolean(this.plan().plant);
@@ -47,115 +140,134 @@ class AiController {
             this.player.placeBomb(this.store);
         if (!step)
             return;
-        const direction = (_a = (0,_board__WEBPACK_IMPORTED_MODULE_1__.getAdjacentPositions)(this.player).find((next) => (0,_board__WEBPACK_IMPORTED_MODULE_1__.samePosition)(next, step))) === null || _a === void 0 ? void 0 : _a.direction;
+        const direction = (_a = (0,_board__WEBPACK_IMPORTED_MODULE_3__.getAdjacentPositions)(this.player).find((next) => (0,_board__WEBPACK_IMPORTED_MODULE_3__.samePosition)(next, step))) === null || _a === void 0 ? void 0 : _a.direction;
         if (!direction)
             return;
-        const bomb = _entities_bomb__WEBPACK_IMPORTED_MODULE_0__.Bomb.findAt(this.store, step);
+        const bomb = _entities_bomb__WEBPACK_IMPORTED_MODULE_2__.Bomb.findAt(this.store, step);
         if (!bomb || this.player.kickBomb(this.store, bomb, direction))
             this.player.moveTo(step, direction);
     }
     plan(allowPlant = true) {
         var _a;
-        const { store, player } = this;
-        const opponent = _state__WEBPACK_IMPORTED_MODULE_4__.GameState.from(store).aliveOpponentOf(player.id);
+        const { store, player, weights } = this;
+        const state = _state__WEBPACK_IMPORTED_MODULE_6__.GameState.from(store);
+        const opponent = state.aliveOpponentOf(player.id);
         if (opponent && player.canKickBombs && store.bombs.length) {
             const kick = this.findKick(opponent);
             if (kick)
                 return { step: kick };
         }
-        const danger = (0,_hazards__WEBPACK_IMPORTED_MODULE_3__.forecastHazards)(store);
+        const danger = (0,_hazards__WEBPACK_IMPORTED_MODULE_5__.forecastHazards)(store);
+        const distance = opponent ? (0,_board__WEBPACK_IMPORTED_MODULE_3__.manhattan)(player, opponent) : 0;
+        if (weights && opponent && distance <= _ai_duel__WEBPACK_IMPORTED_MODULE_0__.DUEL_DISTANCE) {
+            return (0,_ai_duel__WEBPACK_IMPORTED_MODULE_0__.chooseDuelAction)(store, player, opponent, danger, allowPlant, weights);
+        }
         const hasBomb = player.canPlaceBomb(store);
         const canPlant = allowPlant && hasBomb;
-        // A counterattack in a blast lane is only viable if the combined chain still has an exit.
-        if (canPlant && opponent && player.bombWouldHitOpponent(store) && !player.previewBomb.wouldHitVisibleItem(store)) {
-            const step = (0,_pathfinding__WEBPACK_IMPORTED_MODULE_5__.escapeAfterPlanting)(store, player, player);
-            if (step)
-                return { step, plant: true };
+        // With less than one fuse per remaining square, prioritize opening a path over collecting items.
+        const urgent = weights !== null && distance * _constants__WEBPACK_IMPORTED_MODULE_4__.BOMB_FUSE_FRAMES > _constants__WEBPACK_IMPORTED_MODULE_4__.MAX_FRAMES - store.frameCount;
+        if (canPlant && opponent) {
+            const bomb = player.previewBomb;
+            // One follow-up bomb clears a path without forcing repeated retreats.
+            const chain = urgent &&
+                danger[(0,_board__WEBPACK_IMPORTED_MODULE_3__.cellIndex)(player)] > 1 &&
+                state.activeBombsOwnedBy(player.id).length === 1 &&
+                bomb.wouldHitContribution(store);
+            if ((chain || bomb.wouldHitOpponent(store)) && !bomb.wouldHitVisibleItem(store)) {
+                const step = (0,_pathfinding__WEBPACK_IMPORTED_MODULE_7__.escapeAfterPlanting)(store, player, player);
+                if (step)
+                    return { step, plant: true };
+            }
         }
-        if (danger[(0,_board__WEBPACK_IMPORTED_MODULE_1__.cellIndex)(player)])
-            return { step: (0,_pathfinding__WEBPACK_IMPORTED_MODULE_5__.findEscapeStep)(store, player, danger) };
+        if (danger[(0,_board__WEBPACK_IMPORTED_MODULE_3__.cellIndex)(player)])
+            return { step: (0,_pathfinding__WEBPACK_IMPORTED_MODULE_7__.findEscapeStep)(store, player, danger) };
         if (!opponent)
             return { step: null };
-        const { routes, direct } = (0,_pathfinding__WEBPACK_IMPORTED_MODULE_5__.findRoutes)(store, player, opponent, danger);
+        const { routes, direct } = (0,_pathfinding__WEBPACK_IMPORTED_MODULE_7__.findRoutes)(store, player, opponent, danger);
         const visible = new Set();
         const useful = new Set();
         for (const item of store.items) {
             if (!item.visible)
                 continue;
-            visible.add((0,_board__WEBPACK_IMPORTED_MODULE_1__.cellIndex)(item));
+            visible.add((0,_board__WEBPACK_IMPORTED_MODULE_3__.cellIndex)(item));
             if (!player.canKickBombs || item.type !== 'bomb-kick')
-                useful.add((0,_board__WEBPACK_IMPORTED_MODULE_1__.cellIndex)(item));
+                useful.add((0,_board__WEBPACK_IMPORTED_MODULE_3__.cellIndex)(item));
         }
         if (useful.size) {
-            const item = routes.find(({ position }) => useful.has((0,_board__WEBPACK_IMPORTED_MODULE_1__.cellIndex)(position)));
-            if (item && (!direct || item.distance < direct.distance))
+            const item = routes.find(({ position }) => useful.has((0,_board__WEBPACK_IMPORTED_MODULE_3__.cellIndex)(position)));
+            if (item && (!urgent || item.distance <= _ai_duel__WEBPACK_IMPORTED_MODULE_0__.DUEL_DISTANCE) && (!direct || item.distance < direct.distance))
                 return { step: item.firstStep };
         }
         if (direct && direct.distance <= 1) {
             // Don't pile up or wait in a dead end if a bomb here would trap us.
-            const alternate = routes.find(({ distance, position }) => distance === 1 && !(0,_board__WEBPACK_IMPORTED_MODULE_1__.samePosition)(position, opponent));
+            const alternate = routes.find(({ distance, position }) => distance === 1 && !(0,_board__WEBPACK_IMPORTED_MODULE_3__.samePosition)(position, opponent));
             return { step: (_a = alternate === null || alternate === void 0 ? void 0 : alternate.firstStep) !== null && _a !== void 0 ? _a : null };
         }
         if (hasBomb) {
-            const spot = this.findBombSpot(routes, opponent, direct, visible, danger);
+            const spot = this.findBombSpot(routes, opponent, direct, visible, danger, urgent);
             if (spot === null || spot === void 0 ? void 0 : spot.route.firstStep)
                 return { step: spot.route.firstStep };
             if (spot)
                 return canPlant ? { plant: true, step: spot.escape } : { step: null };
         }
         // When the opponent is in a blast lane, approach the closest safe square instead.
-        const chase = direct !== null && direct !== void 0 ? direct : routes.reduce((best, route) => ((0,_board__WEBPACK_IMPORTED_MODULE_1__.manhattan)(route.position, opponent) < (0,_board__WEBPACK_IMPORTED_MODULE_1__.manhattan)(best.position, opponent) ? route : best));
+        const chase = direct !== null && direct !== void 0 ? direct : routes.reduce((best, route) => ((0,_board__WEBPACK_IMPORTED_MODULE_3__.manhattan)(route.position, opponent) < (0,_board__WEBPACK_IMPORTED_MODULE_3__.manhattan)(best.position, opponent) ? route : best));
         return { step: chase.firstStep };
     }
-    findBombSpot(routes, opponent, direct, visible, danger) {
+    findBombSpot(routes, opponent, direct, visible, danger, urgent) {
         const { store, player } = this;
         if (direct && direct.distance <= player.blastRange + 1)
             return null;
         const besidePath = direct && blocksBesidePath(store, direct);
         if ((besidePath === null || besidePath === void 0 ? void 0 : besidePath.size) === 0)
             return null;
-        const costs = direct ? null : (0,_pathfinding__WEBPACK_IMPORTED_MODULE_5__.costsToTarget)(store, opponent);
-        if (costs && costs[(0,_board__WEBPACK_IMPORTED_MODULE_1__.cellIndex)(player)] === (0,_board__WEBPACK_IMPORTED_MODULE_1__.manhattan)(player, opponent))
+        const costs = direct ? null : (0,_pathfinding__WEBPACK_IMPORTED_MODULE_7__.costsToTarget)(store, opponent);
+        if (costs && costs[(0,_board__WEBPACK_IMPORTED_MODULE_3__.cellIndex)(player)] === (0,_board__WEBPACK_IMPORTED_MODULE_3__.manhattan)(player, opponent))
             return null;
-        const previous = (0,_pathfinding__WEBPACK_IMPORTED_MODULE_5__.getPreviousPlayerPosition)(store, player.id);
+        const previous = (0,_pathfinding__WEBPACK_IMPORTED_MODULE_7__.getPreviousPlayerPosition)(store, player.id);
         const candidates = [];
         for (const route of routes) {
             const { position, firstStep, distance } = route;
             // Even a completely clear route through this site cannot beat the current path.
-            if (costs && distance + (0,_board__WEBPACK_IMPORTED_MODULE_1__.manhattan)(position, opponent) >= costs[(0,_board__WEBPACK_IMPORTED_MODULE_1__.cellIndex)(player)])
+            if (costs && distance + (0,_board__WEBPACK_IMPORTED_MODULE_3__.manhattan)(position, opponent) >= costs[(0,_board__WEBPACK_IMPORTED_MODULE_3__.cellIndex)(player)])
                 continue;
             if (direct && distance >= direct.distance)
                 break;
-            const blast = _entities_bomb__WEBPACK_IMPORTED_MODULE_0__.Bomb.getBlastCells(store, position, player.blastRange);
-            if (visible.size && blast.some((cell) => visible.has((0,_board__WEBPACK_IMPORTED_MODULE_1__.cellIndex)(cell))))
+            const blast = _entities_bomb__WEBPACK_IMPORTED_MODULE_2__.Bomb.getBlastCells(store, position, player.blastRange);
+            if (visible.size && blast.some((cell) => visible.has((0,_board__WEBPACK_IMPORTED_MODULE_3__.cellIndex)(cell))))
                 continue;
-            const blocks = blast.filter((cell) => !danger[(0,_board__WEBPACK_IMPORTED_MODULE_1__.cellIndex)(cell)] && (0,_board__WEBPACK_IMPORTED_MODULE_1__.isContributionCell)(store, cell));
+            const blocks = blast.filter((cell) => !danger[(0,_board__WEBPACK_IMPORTED_MODULE_3__.cellIndex)(cell)] && (0,_board__WEBPACK_IMPORTED_MODULE_3__.isContributionCell)(store, cell));
             if (!blocks.length)
                 continue;
-            let score = distance * _constants__WEBPACK_IMPORTED_MODULE_2__.AI_SCORE.ORIGIN_DISTANCE_WEIGHT - blocks.length * _constants__WEBPACK_IMPORTED_MODULE_2__.AI_SCORE.CONTRIBUTION_COUNT_REWARD;
+            let score = distance * _constants__WEBPACK_IMPORTED_MODULE_4__.AI_SCORE.ORIGIN_DISTANCE_WEIGHT - blocks.length * _constants__WEBPACK_IMPORTED_MODULE_4__.AI_SCORE.CONTRIBUTION_COUNT_REWARD;
             if (costs) {
                 // Compare complete trips via the newly cleared cells, including the walk to the bomb site.
-                const onward = Math.min(...blocks.map((block) => (0,_board__WEBPACK_IMPORTED_MODULE_1__.manhattan)(position, block) + costs[(0,_board__WEBPACK_IMPORTED_MODULE_1__.cellIndex)(block)]));
-                if (distance + onward >= costs[(0,_board__WEBPACK_IMPORTED_MODULE_1__.cellIndex)(player)])
+                const onward = Math.min(...blocks.map((block) => (0,_board__WEBPACK_IMPORTED_MODULE_3__.manhattan)(position, block) + costs[(0,_board__WEBPACK_IMPORTED_MODULE_3__.cellIndex)(block)]));
+                if (distance + onward >= costs[(0,_board__WEBPACK_IMPORTED_MODULE_3__.cellIndex)(player)])
                     continue;
-                score += onward + (0,_board__WEBPACK_IMPORTED_MODULE_1__.manhattan)(position, opponent) * _constants__WEBPACK_IMPORTED_MODULE_2__.AI_SCORE.OPPONENT_DISTANCE_WEIGHT;
-                if (previous && firstStep && (0,_board__WEBPACK_IMPORTED_MODULE_1__.samePosition)(firstStep, previous))
-                    score += _constants__WEBPACK_IMPORTED_MODULE_2__.AI_SCORE.BACKTRACK_PENALTY;
+                if (urgent) {
+                    score = distance + onward;
+                }
+                else {
+                    score += onward + (0,_board__WEBPACK_IMPORTED_MODULE_3__.manhattan)(position, opponent) * _constants__WEBPACK_IMPORTED_MODULE_4__.AI_SCORE.OPPONENT_DISTANCE_WEIGHT;
+                    if (previous && firstStep && (0,_board__WEBPACK_IMPORTED_MODULE_3__.samePosition)(firstStep, previous))
+                        score += _constants__WEBPACK_IMPORTED_MODULE_4__.AI_SCORE.BACKTRACK_PENALTY;
+                }
             }
             else {
-                if (!blocks.some((block) => besidePath === null || besidePath === void 0 ? void 0 : besidePath.has((0,_board__WEBPACK_IMPORTED_MODULE_1__.cellIndex)(block))))
+                if (!blocks.some((block) => besidePath === null || besidePath === void 0 ? void 0 : besidePath.has((0,_board__WEBPACK_IMPORTED_MODULE_3__.cellIndex)(block))))
                     continue;
                 for (const block of blocks) {
-                    score -= _constants__WEBPACK_IMPORTED_MODULE_2__.ITEM_DROP_CHANCE_BY_LEVEL[store.grid[block.x][block.y].level] * _constants__WEBPACK_IMPORTED_MODULE_2__.AI_SCORE.ITEM_DROP_CHANCE_REWARD;
+                    score -= _constants__WEBPACK_IMPORTED_MODULE_4__.ITEM_DROP_CHANCE_BY_LEVEL[store.grid[block.x][block.y].level] * _constants__WEBPACK_IMPORTED_MODULE_4__.AI_SCORE.ITEM_DROP_CHANCE_REWARD;
                 }
-                score += Math.min(...blocks.map((block) => (0,_board__WEBPACK_IMPORTED_MODULE_1__.manhattan)(block, opponent))) * _constants__WEBPACK_IMPORTED_MODULE_2__.AI_SCORE.OPPONENT_DISTANCE_WEIGHT;
+                score += Math.min(...blocks.map((block) => (0,_board__WEBPACK_IMPORTED_MODULE_3__.manhattan)(block, opponent))) * _constants__WEBPACK_IMPORTED_MODULE_4__.AI_SCORE.OPPONENT_DISTANCE_WEIGHT;
             }
             candidates.push({ route, score });
         }
         // Escape previews are only necessary for contenders, in preference order.
-        candidates.sort((a, b) => a.score - b.score || (0,_board__WEBPACK_IMPORTED_MODULE_1__.cellIndex)(a.route.position) - (0,_board__WEBPACK_IMPORTED_MODULE_1__.cellIndex)(b.route.position));
+        candidates.sort((a, b) => a.score - b.score || (0,_board__WEBPACK_IMPORTED_MODULE_3__.cellIndex)(a.route.position) - (0,_board__WEBPACK_IMPORTED_MODULE_3__.cellIndex)(b.route.position));
         for (const { route } of candidates) {
-            const escape = (0,_pathfinding__WEBPACK_IMPORTED_MODULE_5__.escapeAfterPlanting)(store, player, route.position);
+            const escape = (0,_pathfinding__WEBPACK_IMPORTED_MODULE_7__.escapeAfterPlanting)(store, player, route.position);
             if (escape)
                 return { route, escape };
         }
@@ -163,21 +275,21 @@ class AiController {
     }
     findKick(opponent) {
         const { store, player } = this;
-        const options = (0,_pathfinding__WEBPACK_IMPORTED_MODULE_5__.sortPathOptions)((0,_board__WEBPACK_IMPORTED_MODULE_1__.getAdjacentPositions)(player), {
+        const options = (0,_pathfinding__WEBPACK_IMPORTED_MODULE_7__.sortPathOptions)((0,_board__WEBPACK_IMPORTED_MODULE_3__.getAdjacentPositions)(player), {
             attackSide: player.attackSide,
             origin: player,
             routePreference: player.routePreference,
             target: opponent
         });
         for (const next of options) {
-            const bomb = _entities_bomb__WEBPACK_IMPORTED_MODULE_0__.Bomb.findAt(store, next);
-            if (!bomb || (0,_board__WEBPACK_IMPORTED_MODULE_1__.samePosition)(next, opponent) || (0,_board__WEBPACK_IMPORTED_MODULE_1__.manhattan)(next, opponent) >= (0,_board__WEBPACK_IMPORTED_MODULE_1__.manhattan)(player, opponent))
+            const bomb = _entities_bomb__WEBPACK_IMPORTED_MODULE_2__.Bomb.findAt(store, next);
+            if (!bomb || (0,_board__WEBPACK_IMPORTED_MODULE_3__.samePosition)(next, opponent) || (0,_board__WEBPACK_IMPORTED_MODULE_3__.manhattan)(next, opponent) >= (0,_board__WEBPACK_IMPORTED_MODULE_3__.manhattan)(player, opponent))
                 continue;
-            const kicked = (0,_hazards__WEBPACK_IMPORTED_MODULE_3__.copyBomb)(bomb);
+            const kicked = (0,_hazards__WEBPACK_IMPORTED_MODULE_5__.copyBomb)(bomb);
             if (!kicked.kick(store, next.direction))
                 continue;
-            const danger = (0,_hazards__WEBPACK_IMPORTED_MODULE_3__.forecastHazards)(store, store.bombs.map((other) => (other === bomb ? kicked : other)));
-            if (!danger[(0,_board__WEBPACK_IMPORTED_MODULE_1__.cellIndex)(next)])
+            const danger = (0,_hazards__WEBPACK_IMPORTED_MODULE_5__.forecastHazards)(store, store.bombs.map((other) => (other === bomb ? kicked : other)));
+            if (!danger[(0,_board__WEBPACK_IMPORTED_MODULE_3__.cellIndex)(next)])
                 return next;
         }
         return null;
@@ -673,19 +785,23 @@ class GameEngine {
     }
     start() {
         return __awaiter(this, void 0, void 0, function* () {
-            this.resetState();
-            this.store.grid = _shared_utils_utils__WEBPACK_IMPORTED_MODULE_0__.Utils.createGridFromData(this.store);
-            (0,_entities_player__WEBPACK_IMPORTED_MODULE_5__.clearPlayerSpawnAreas)(this.store);
-            this.store.initialColors = this.store.grid.map((col) => col.map((cell) => cell.color));
-            _entities_item__WEBPACK_IMPORTED_MODULE_4__.Item.createHiddenItems(this.store);
-            (0,_entities_player__WEBPACK_IMPORTED_MODULE_5__.placePlayers)(this.store);
-            this.pushSnapshot();
-            while (this.alivePlayerCount() > 1 && this.store.frameCount < _constants__WEBPACK_IMPORTED_MODULE_2__.MAX_FRAMES) {
-                this.update();
-            }
+            this.simulate();
             this.appendDeathAnimationSnapshots();
             this.finish();
         });
+    }
+    simulate(lineup) {
+        _state__WEBPACK_IMPORTED_MODULE_6__.GameState.from(this.store).reset();
+        this.store.grid = _shared_utils_utils__WEBPACK_IMPORTED_MODULE_0__.Utils.createGridFromData(this.store);
+        (0,_entities_player__WEBPACK_IMPORTED_MODULE_5__.clearPlayerSpawnAreas)(this.store);
+        this.store.initialColors = this.store.grid.map((col) => col.map((cell) => cell.color));
+        _entities_item__WEBPACK_IMPORTED_MODULE_4__.Item.createHiddenItems(this.store);
+        (0,_entities_player__WEBPACK_IMPORTED_MODULE_5__.placePlayers)(this.store);
+        this.pushSnapshot();
+        const bots = this.store.players.map((player) => new _ai__WEBPACK_IMPORTED_MODULE_3__.AiController(this.store, player, lineup === null || lineup === void 0 ? void 0 : lineup[player.id]));
+        while (bots.every((bot) => bot.player.alive) && this.store.frameCount < _constants__WEBPACK_IMPORTED_MODULE_2__.MAX_FRAMES) {
+            this.update(bots);
+        }
     }
     stop() {
         clearInterval(this.store.gameInterval);
@@ -698,14 +814,14 @@ class GameEngine {
             items: this.store.items.map((item) => (Object.assign({}, item)))
         });
     }
-    update() {
+    update(bots) {
         this.store.frameCount++;
         (0,_hazards__WEBPACK_IMPORTED_MODULE_7__.advanceHazards)(this.store);
         this.killPlayersInActiveExplosions();
-        for (const player of this.store.players) {
+        for (const ai of bots) {
+            const { player } = ai;
             if (!player.alive)
                 continue;
-            const ai = new _ai__WEBPACK_IMPORTED_MODULE_3__.AiController(this.store, player);
             const moveCount = player.nextMoveCount();
             for (let moveIndex = 0; moveIndex < moveCount && player.alive; moveIndex++) {
                 ai.movePlayer(moveIndex === 0);
@@ -736,9 +852,6 @@ class GameEngine {
             this.pushSnapshot();
         }
     }
-    resetState() {
-        _state__WEBPACK_IMPORTED_MODULE_6__.GameState.from(this.store).reset();
-    }
     finish() {
         const svg = _renderers_svg__WEBPACK_IMPORTED_MODULE_1__.Renderer.generateAnimatedSVG(this.store);
         this.store.config.svgCallback(svg);
@@ -750,9 +863,6 @@ class GameEngine {
             });
         }
         this.store.config.gameOverCallback();
-    }
-    alivePlayerCount() {
-        return this.store.players.filter((player) => player.alive).length;
     }
 }
 const stopGame = (store) => __awaiter(void 0, void 0, void 0, function* () { return new GameEngine(store).stop(); });
@@ -1079,9 +1189,9 @@ class GameState {
 
 __webpack_require__.r(__webpack_exports__);
 /* harmony export */ __webpack_require__.d(__webpack_exports__, {
-/* harmony export */   storeTemplate: () => (/* binding */ storeTemplate)
+/* harmony export */   createStore: () => (/* binding */ createStore)
 /* harmony export */ });
-const storeTemplate = {
+const createStore = (config = {}) => ({
     frameCount: 0,
     contributions: [],
     grid: [],
@@ -1097,8 +1207,10 @@ const storeTemplate = {
     initialColors: [],
     cellEvents: [],
     explosionEvents: [],
-    config: undefined
-};
+    config: Object.assign({ platform: 'github', username: '', gameTheme: 'github', githubSettings: { accessToken: '' }, svgCallback() { },
+        gameOverCallback() { },
+        pointsIncreasedCallback() { } }, config)
+});
 
 
 /***/ }),
@@ -1698,17 +1810,7 @@ class BombermanRenderer {
     }
     start() {
         return __awaiter(this, void 0, void 0, function* () {
-            const defaultConfig = {
-                platform: 'github',
-                username: '',
-                svgCallback: (_) => { },
-                gameOverCallback: () => { },
-                gameTheme: 'github',
-                pointsIncreasedCallback: (_) => { },
-                githubSettings: { accessToken: '' }
-            };
-            this.store = JSON.parse(JSON.stringify(_core_store__WEBPACK_IMPORTED_MODULE_3__.storeTemplate));
-            this.store.config = Object.assign(Object.assign({}, defaultConfig), this.conf);
+            this.store = (0,_core_store__WEBPACK_IMPORTED_MODULE_3__.createStore)(this.conf);
             this.store.contributions = yield _shared_providers_providers__WEBPACK_IMPORTED_MODULE_0__.Providers.fetchContributions(this.store);
             _shared_utils_utils__WEBPACK_IMPORTED_MODULE_1__.Utils.buildMonthLabels(this.store);
             yield _core_game__WEBPACK_IMPORTED_MODULE_2__.Game.startGame(this.store);
