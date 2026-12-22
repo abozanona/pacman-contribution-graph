@@ -2,6 +2,28 @@
 
 Both players use the seven saved [weights](weights.ts) in every rendered game. Training runs offline in Node.js. The rule-based bot serves as a fixed opponent for training and evaluation.
 
+## Where the model fits
+
+The [controller](../core/ai.ts) plans each move. A safe bomb kick takes priority. Otherwise, the controller calls the [duel model](duel.ts) when the opponent is within four grid steps.
+
+```mermaid
+sequenceDiagram
+    participant Game as Game engine
+    participant Bot as Controller
+    participant Model as Duel model
+
+    Game->>Bot: Request the next move
+    alt Close combat
+        Bot->>Model: Current board and hazards
+        Model-->>Bot: Where to step and whether to plant
+    else Other situations
+        Bot->>Bot: Choose a move using rules
+    end
+    Bot->>Game: Apply the chosen move
+```
+
+Both paths return the same kind of action. For example, if the model chooses to plant a bomb and step left, the controller places the bomb and moves the bot left. The [game engine](../core/game.ts) then continues with the updated board.
+
 ## Run locally
 
 Run these commands from the repository root with the development dependencies installed. Compile the trainer before the first run and whenever the source or saved weights change.
