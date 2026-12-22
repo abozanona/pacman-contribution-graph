@@ -1,14 +1,16 @@
-import { GameTheme } from '../../shared/types';
+import { AnimationData, GameTheme } from '../../shared/types';
 import { Utils } from '../../shared/utils/utils';
+import { cellIndex, inBounds, samePosition, translate } from '../core/board';
 import { CELL_SIZE, DELTA_TIME, GAP_SIZE, GRID_HEIGHT, GRID_WIDTH, SPRITE_SETS, SVG } from '../core/constants';
 import { ITEM_DEFINITIONS } from '../entities/item';
-import { BombermanStore, BombState, CellEvent, Direction, ExplosionEvent, ItemState, PlayerState } from '../types';
+import { BombermanStore, Direction, ExplosionEvent, ItemState, PlayerState, Position } from '../types';
 import {
-	buildChangingValuesAnimation,
 	buildFrameValueAnimation,
-	buildStepwiseLinearAnimation,
-	buildValueWindowAnimation,
-	buildVisibilityAnimation
+	buildSampledAnimation,
+	buildWindowAnimation,
+	FrameValueChange,
+	FrameWindow,
+	groupNonOverlapping
 } from './animation';
 
 type SpriteFrame = {
@@ -26,27 +28,8 @@ type SpriteSymbol = {
 
 type SpriteCycle = readonly SpriteSymbol[];
 type BlastSpriteKind = 'center' | 'segment' | 'end';
-type BlastDirection = PlayerState['direction'];
-type WalkFrameKey =
-	| 'walkDown0'
-	| 'walkDown1'
-	| 'walkDown2'
-	| 'walkDown3'
-	| 'walkUp0'
-	| 'walkUp1'
-	| 'walkUp2'
-	| 'walkUp3'
-	| 'walkRight0'
-	| 'walkRight1'
-	| 'walkRight2'
-	| 'walkRight3'
-	| 'walkRight4'
-	| 'walkRight5';
-type PlayerWalkSpriteSet = Record<WalkFrameKey, SpriteFrame>;
-type BlastAnimationContext = {
-	explosion: ExplosionEvent;
-	spriteFrameIndex: number;
-};
+type PlayerSpriteSet = typeof SPRITE_SETS.player | typeof SPRITE_SETS.plunderBomber;
+
 type PlayerTimeline = {
 	positions: string[];
 	opacities: string[];
@@ -55,7 +38,7 @@ type PlayerTimeline = {
 type SvgRenderContext = {
 	store: BombermanStore;
 	theme: GameTheme;
-	cellEventsByPosition: Map<string, CellEvent[]>;
+	spriteRef: (sprite: SpriteSymbol) => string;
 	totalDurationMs: number;
 };
 
@@ -67,99 +50,212 @@ class MonthLabelsLayerRenderer implements SvgLayerRenderer {
 	render({ store, theme }: SvgRenderContext) {
 		if (store.config.showMonthLabels === false) return '';
 		let svg = '';
-		let lastMonth = '';
 		for (let x = 0; x < GRID_WIDTH; x++) {
-			if (store.monthLabels[x] === lastMonth) continue;
+			if (!store.monthLabels[x]) continue;
 			const xPos = x * (CELL_SIZE + GAP_SIZE) + CELL_SIZE / 2;
 			svg += `<text x="${xPos}" y="${SVG.MONTH_LABEL_Y}" text-anchor="middle" font-size="${SVG.MONTH_LABEL_FONT_SIZE}" fill="${theme.textColor}">${store.monthLabels[x]}</text>`;
-			lastMonth = store.monthLabels[x];
 		}
 		return svg;
 	}
 }
 
 class GridLayerRenderer implements SvgLayerRenderer {
-	render({ store, theme, cellEventsByPosition, totalDurationMs }: SvgRenderContext) {
-		let svg = '';
+	render(context: SvgRenderContext) {
+		const { store, theme } = context;
+		const step = CELL_SIZE + GAP_SIZE;
+		const tile = `width="${CELL_SIZE}" height="${CELL_SIZE}" rx="${SVG.CELL_RADIUS}"`;
+		const empty = theme.intensityColors[0];
+		let svg = `<defs><pattern id="bm-grid" patternUnits="userSpaceOnUse" y="${SVG.HEADER_HEIGHT}" width="${step}" height="${step}"><rect ${tile} fill="${empty}"/></pattern></defs>`;
+		svg += `<rect y="${SVG.HEADER_HEIGHT}" width="${GRID_WIDTH * step}" height="${GRID_HEIGHT * step}" fill="url(#bm-grid)"/>`;
+
+		// A contribution can only be destroyed once. All cells cleared on the same tick
+		// disappear together, exposing the repeating empty grid underneath.
+		const clearedAt = new Map(store.cellEvents.map((event) => [cellIndex(event), event.frameIndex]));
+		const groups = new Map<number, string[]>();
 		for (let x = 0; x < GRID_WIDTH; x++) {
 			for (let y = 0; y < GRID_HEIGHT; y++) {
-				const colorAnim = getCellAnimationData(store, x, y, cellEventsByPosition);
-				svg += `<rect id="c-${x}-${y}" x="${toSvgX(x)}" y="${toSvgY(y)}" width="${CELL_SIZE}" height="${CELL_SIZE}" rx="${SVG.CELL_RADIUS}" fill="${store.initialColors[x]?.[y] ?? theme.intensityColors[0]}">`;
-				if (colorAnim) {
-					svg += `<animate attributeName="fill" calcMode="discrete" dur="${totalDurationMs}ms" repeatCount="indefinite" values="${colorAnim.values}" keyTimes="${colorAnim.keyTimes}"/>`;
-				}
-				svg += `</rect>`;
+				const color = store.initialColors[x]?.[y] ?? empty;
+				if (color === empty) continue;
+				const end = clearedAt.get(cellIndex({ x, y })) ?? store.gameHistory.length;
+				const group = groups.get(end) ?? [];
+				group.push(`<rect x="${toSvgX(x)}" y="${toSvgY(y)}" ${tile} fill="${color}"/>`);
+				groups.set(end, group);
 			}
+		}
+
+		for (const [end, cells] of groups) {
+			if (end === store.gameHistory.length) svg += cells.join('');
+			else if (end > 0) svg += `<g>${displayWindows(context, [{ startFrame: 0, endFrameExclusive: end }])}${cells.join('')}</g>`;
 		}
 		return svg;
 	}
 }
 
+const animate = (name: string, animation: AnimationData | null, duration: number, mode: 'discrete' | 'linear' = 'discrete') => {
+	if (!animation) return '';
+	const tag = name === 'transform' ? 'animateTransform type="translate"' : 'animate';
+	return `<${tag} attributeName="${name}" calcMode="${mode}" dur="${duration}ms" repeatCount="indefinite" keyTimes="${animation.keyTimes}" values="${animation.values}"/>`;
+};
+
+const timeline = <T extends FrameWindow>(context: SvgRenderContext, track: T[], name: string, value: (event: T) => string) => {
+	const changes: FrameValueChange[] = [];
+	const initial = value(track[0]);
+	let current = initial;
+	for (let i = 1; i < track.length; i++) {
+		const event = track[i];
+		const next = value(event);
+		if (current !== next) changes.push({ frameIndex: event.startFrame, value: next });
+		current = next;
+	}
+	return animate(name, buildFrameValueAnimation(context.store.gameHistory.length, initial, changes), context.totalDurationMs);
+};
+
+const displayWindows = (context: SvgRenderContext, windows: FrameWindow[]) =>
+	animate(
+		'display',
+		buildWindowAnimation(context.store.gameHistory.length, windows, () => 'inline', 'none'),
+		context.totalDurationMs
+	);
+
 class BombLayerRenderer implements SvgLayerRenderer {
-	render({ store, totalDurationMs }: SvgRenderContext) {
+	render(context: SvgRenderContext) {
+		const bombs = collectBombs(context.store);
+		const tracks = groupNonOverlapping(bombs.filter((event) => !event.moves.length));
 		let svg = '';
-		const totalFrames = store.gameHistory.length;
-		for (const { bomb, startFrame, endFrameExclusive, positions } of collectBombs(store)) {
-			const opacityAnim = buildVisibilityAnimation(totalFrames, startFrame, endFrameExclusive);
-			const initialOpacity = startFrame === 0 ? '1' : '0';
-			svg += `<g id="bomb-${bomb.id}" opacity="${initialOpacity}">`;
-			if (opacityAnim) {
-				svg += `<animate attributeName="opacity" calcMode="discrete" dur="${totalDurationMs}ms" repeatCount="indefinite" keyTimes="${opacityAnim.keyTimes}" values="${opacityAnim.values}"/>`;
-			}
-			svg += renderBombPulse(positions, totalDurationMs);
-			svg += `</g>`;
+		// A single discrete translation both places and hides the sprite. A reused group
+		// can never become visible at its previous position, even for one paint.
+		const hidden = `0 ${-CELL_SIZE}`;
+		const position = (event: BombRenderEvent) => `${event.x} ${event.y}`;
+		for (const track of tracks) {
+			const first = track[0];
+			const initial = first.startFrame === 0 ? position(first) : hidden;
+			svg += `<g id="bomb-${first.id}" transform="translate(${initial})">`;
+			svg += animate(
+				'transform',
+				buildWindowAnimation(context.store.gameHistory.length, track, position, hidden),
+				context.totalDurationMs
+			);
+			svg += renderBombPulse(context);
+			svg += '</g>';
+		}
+		// Kicked bombs have their own continuous x/y animation, starting at the kick source.
+		for (const bomb of bombs) {
+			if (!bomb.moves.length) continue;
+			svg += `<g id="bomb-${bomb.id}" display="${bomb.startFrame === 0 ? 'inline' : 'none'}">`;
+			svg += displayWindows(context, [bomb]);
+			svg += renderBombPulse(context, bomb);
+			svg += '</g>';
 		}
 		return svg;
 	}
 }
 
 class ItemLayerRenderer implements SvgLayerRenderer {
-	render({ store, totalDurationMs }: SvgRenderContext) {
+	render({ store, totalDurationMs, spriteRef }: SvgRenderContext) {
 		let svg = '';
 		const totalFrames = store.gameHistory.length;
-		for (const { item, startFrame, endFrameExclusive } of collectItems(store)) {
-			const opacityAnim = buildVisibilityAnimation(totalFrames, startFrame, endFrameExclusive);
+		for (const event of collectItems(store)) {
+			const { item, startFrame } = event;
+			const opacityAnim = buildWindowAnimation(totalFrames, [event], () => '1', '0');
 			const x = toSvgX(item.x) + (CELL_SIZE - SVG.ITEM_WIDTH) / 2;
 			const y = toSvgY(item.y) + (CELL_SIZE - SVG.ITEM_HEIGHT) / 2;
-			svg += `<use id="item-${item.id}" x="${x}" y="${y}" width="${SVG.ITEM_WIDTH}" height="${SVG.ITEM_HEIGHT}" href="${getItemRef(item.type)}" opacity="${startFrame === 0 ? '1' : '0'}">`;
-			if (opacityAnim) {
-				svg += `<animate attributeName="opacity" calcMode="discrete" dur="${totalDurationMs}ms" repeatCount="indefinite" keyTimes="${opacityAnim.keyTimes}" values="${opacityAnim.values}"/>`;
-			}
+			svg += `<use id="item-${item.id}" x="${x}" y="${y}" width="${SVG.ITEM_WIDTH}" height="${SVG.ITEM_HEIGHT}" href="${spriteRef(ITEM_SPRITES[item.type])}" opacity="${startFrame === 0 ? '1' : '0'}">`;
+			svg += animate('opacity', opacityAnim, totalDurationMs);
 			svg += `</use>`;
 		}
 		return svg;
 	}
 }
 
+type BlastEvent = FrameWindow & {
+	position: string;
+	arms: Record<Direction, number>;
+};
+
 class ExplosionLayerRenderer implements SvgLayerRenderer {
-	render({ store, totalDurationMs }: SvgRenderContext) {
-		let svg = '';
-		for (const explosion of store.explosionEvents) {
-			svg += renderExplosionAnimation(store, explosion, totalDurationMs);
-		}
-		return svg;
+	render(context: SvgRenderContext) {
+		const events = context.store.explosionEvents.map((event) => ({
+			startFrame: event.frameIndex,
+			endFrameExclusive: event.frameIndex + event.remainingFrames,
+			position: centerPosition(event.x, event.y),
+			arms: getExplosionArmLengths(event)
+		}));
+		return groupNonOverlapping(events)
+			.map((track, index) => this.renderTrack(context, track, index))
+			.join('');
+	}
+
+	private renderTrack(context: SvgRenderContext, track: BlastEvent[], index: number) {
+		const id = `bm-explosion-shape-${index}`;
+		const thickness = SVG.BLAST_THICKNESS;
+		// Each sprite phase has fixed references. Only its display windows change, shared by all four arms.
+		const phases = BLAST_SPRITES.center.map((_, phase) => {
+			const windows = track.flatMap(({ startFrame, endFrameExclusive }) => {
+				const active: FrameWindow[] = [];
+				for (
+					let frame = startFrame + phase;
+					frame < endFrameExclusive && frame < context.store.gameHistory.length;
+					frame += BLAST_SPRITES.center.length
+				) {
+					active.push({ startFrame: frame, endFrameExclusive: frame + 1 });
+				}
+				return active;
+			});
+			return windows.length
+				? { display: windows[0].startFrame === 0 ? 'inline' : 'none', animation: displayWindows(context, windows) }
+				: null;
+		});
+		const symbol = (kind: BlastSpriteKind) => {
+			const { width, height } = BLAST_SPRITES[kind][0].frame;
+			const sprites = phases
+				.map((phase, i) =>
+					phase
+						? `<use href="${context.spriteRef(BLAST_SPRITES[kind][i])}" width="${width}" height="${height}" display="${phase.display}">${phase.animation}</use>`
+						: ''
+				)
+				.join('');
+			return `<symbol id="${id}-${kind}" viewBox="0 0 ${width} ${height}" preserveAspectRatio="none">${sprites}</symbol>`;
+		};
+
+		const arm = (direction: Direction, angle: number) => {
+			const length = (event: BlastEvent) => event.arms[direction] * (CELL_SIZE + GAP_SIZE);
+			if (!track.some(length)) return '';
+			const width = (event: BlastEvent) => String(length(event));
+			const tip = (event: BlastEvent) => String(length(event) - CELL_SIZE / 2);
+			const display = (event: BlastEvent) => (length(event) ? 'inline' : 'none');
+			return (
+				`<g transform="rotate(${angle})" display="${display(track[0])}">${timeline(context, track, 'display', display)}` +
+				`<use href="#${id}-segment" y="${-thickness / 2}" width="${width(track[0])}" height="${thickness}">${timeline(context, track, 'width', width)}</use>` +
+				`<use href="#${id}-end" x="${tip(track[0])}" y="${-thickness / 2}" width="${CELL_SIZE}" height="${thickness}">${timeline(context, track, 'x', tip)}</use></g>`
+			);
+		};
+		const connector = (angle: number) =>
+			`<use href="#${id}-segment" transform="rotate(${angle})" x="${-CELL_SIZE / 2}" y="${-thickness / 2}" width="${CELL_SIZE}" height="${thickness}"/>`;
+		return (
+			`<defs>${symbol('center')}${symbol('segment')}${symbol('end')}</defs>` +
+			`<g transform="translate(${track[0].position})" opacity="${SVG.EXPLOSION_OPACITY}">${timeline(context, track, 'transform', (event) => event.position)}` +
+			arm('left', 180) +
+			arm('right', 0) +
+			arm('up', -90) +
+			arm('down', 90) +
+			connector(0) +
+			connector(90) +
+			`<use href="#${id}-center" x="${-thickness / 2}" y="${-thickness / 2}" width="${thickness}" height="${thickness}"/></g>`
+		);
 	}
 }
 
 class PlayerLayerRenderer implements SvgLayerRenderer {
-	render({ store, totalDurationMs }: SvgRenderContext) {
+	render({ store, totalDurationMs, spriteRef }: SvgRenderContext) {
+		const animateSamples = (name: string, values: string[], mode: 'discrete' | 'linear' = 'discrete') =>
+			animate(name, buildSampledAnimation(values, mode), totalDurationMs, mode);
 		let svg = '';
 		for (const player of store.players) {
-			const { positions, opacities, spriteRefs } = getPlayerTimeline(store, player.id);
-			const positionAnim = buildStepwiseLinearAnimation(positions);
-			const opacityAnim = buildChangingValuesAnimation(opacities);
-			const spriteAnim = buildChangingValuesAnimation(spriteRefs);
-
-			svg += `<use id="player-${player.id}" x="${-SVG.PLAYER_SPRITE_WIDTH / 2}" y="${-SVG.PLAYER_SPRITE_HEIGHT + CELL_SIZE / 2}" width="${SVG.PLAYER_SPRITE_WIDTH}" height="${SVG.PLAYER_SPRITE_HEIGHT}" href="${spriteRefs[0] ?? getDefaultPlayerRef(player.id)}" opacity="${opacities[0] ?? '0'}" transform="translate(${positions[0] ?? '0 0'})">`;
-			if (spriteAnim) {
-				svg += `<animate attributeName="href" calcMode="discrete" dur="${totalDurationMs}ms" repeatCount="indefinite" keyTimes="${spriteAnim.keyTimes}" values="${spriteAnim.values}"/>`;
-			}
-			if (opacityAnim) {
-				svg += `<animate attributeName="opacity" calcMode="discrete" dur="${totalDurationMs}ms" repeatCount="indefinite" keyTimes="${opacityAnim.keyTimes}" values="${opacityAnim.values}"/>`;
-			}
-			if (positionAnim) {
-				svg += `<animateTransform attributeName="transform" type="translate" calcMode="linear" dur="${totalDurationMs}ms" repeatCount="indefinite" keyTimes="${positionAnim.keyTimes}" values="${positionAnim.values}"/>`;
-			}
+			const { positions, opacities, spriteRefs } = getPlayerTimeline(store, player.id, spriteRef);
+			svg += `<use id="player-${player.id}" x="${-SVG.PLAYER_SPRITE_WIDTH / 2}" y="${-SVG.PLAYER_SPRITE_HEIGHT + CELL_SIZE / 2}" width="${SVG.PLAYER_SPRITE_WIDTH}" height="${SVG.PLAYER_SPRITE_HEIGHT}" href="${spriteRefs[0] ?? spriteRef(PLAYER_SPRITE_CHAINS[player.id].down[0])}" opacity="${opacities[0] ?? '0'}" transform="translate(${positions[0] ?? '0 0'})">`;
+			svg += animateSamples('href', spriteRefs);
+			svg += animateSamples('opacity', opacities);
+			svg += animateSamples('transform', positions, 'linear');
 			svg += `</use>`;
 		}
 		return svg;
@@ -175,55 +271,31 @@ const SVG_LAYERS: readonly SvgLayerRenderer[] = [
 	new PlayerLayerRenderer()
 ];
 
-const createPlayerChains = (playerId: PlayerState['id'], spriteSet: PlayerWalkSpriteSet) => {
-	const createChain = (prefix: string, frames: SpriteFrame[], flipX = false) =>
+const createPlayerChains = (playerId: PlayerState['id'], sprites: PlayerSpriteSet) => {
+	const chain = (prefix: string, frames: SpriteFrame[], flipX = false) =>
 		frames.map((frame, i) => ({ id: `bm-player-${playerId}-${prefix}-${i}`, frame, flipX }));
-
+	const horizontal = [
+		sprites.walkRight0,
+		sprites.walkRight1,
+		sprites.walkRight2,
+		sprites.walkRight3,
+		sprites.walkRight4,
+		sprites.walkRight5
+	];
+	const death: SpriteFrame[] = [sprites.death0, sprites.death1, sprites.death2, sprites.death3];
+	if ('death4' in sprites) death.push(sprites.death4);
 	return {
-		down: createChain('down', [spriteSet.walkDown0, spriteSet.walkDown1, spriteSet.walkDown2, spriteSet.walkDown3]),
-		up: createChain('up', [spriteSet.walkUp0, spriteSet.walkUp1, spriteSet.walkUp2, spriteSet.walkUp3]),
-		left: createChain(
-			'left',
-			[
-				spriteSet.walkRight0,
-				spriteSet.walkRight1,
-				spriteSet.walkRight2,
-				spriteSet.walkRight3,
-				spriteSet.walkRight4,
-				spriteSet.walkRight5
-			],
-			true
-		),
-		right: createChain('right', [
-			spriteSet.walkRight0,
-			spriteSet.walkRight1,
-			spriteSet.walkRight2,
-			spriteSet.walkRight3,
-			spriteSet.walkRight4,
-			spriteSet.walkRight5
-		])
+		down: chain('down', [sprites.walkDown0, sprites.walkDown1, sprites.walkDown2, sprites.walkDown3]),
+		up: chain('up', [sprites.walkUp0, sprites.walkUp1, sprites.walkUp2, sprites.walkUp3]),
+		left: chain('left', horizontal, true),
+		right: chain('right', horizontal),
+		death: chain('death', death)
 	};
 };
 
-const PLAYER_SPRITE_CHAINS: Record<PlayerState['id'], Record<PlayerState['direction'], SpriteCycle>> = {
+const PLAYER_SPRITE_CHAINS = {
 	1: createPlayerChains(1, SPRITE_SETS.player),
 	2: createPlayerChains(2, SPRITE_SETS.plunderBomber)
-};
-
-const PLAYER_DEATH_SPRITE_CHAINS: Record<PlayerState['id'], SpriteCycle> = {
-	1: [
-		SPRITE_SETS.player.death0,
-		SPRITE_SETS.player.death1,
-		SPRITE_SETS.player.death2,
-		SPRITE_SETS.player.death3,
-		SPRITE_SETS.player.death4
-	].map((frame, i) => ({ id: `bm-player-1-death-${i}`, frame })),
-	2: [
-		SPRITE_SETS.plunderBomber.death0,
-		SPRITE_SETS.plunderBomber.death1,
-		SPRITE_SETS.plunderBomber.death2,
-		SPRITE_SETS.plunderBomber.death3
-	].map((frame, i) => ({ id: `bm-player-2-death-${i}`, frame }))
 };
 
 const BOMB_SPRITE: SpriteSymbol = { id: 'bm-bomb', frame: SPRITE_SETS.explosions.bombs.fuse0 };
@@ -259,117 +331,66 @@ const generateAnimatedSVG = (store: BombermanStore): string => {
 	const totalFrames = store.gameHistory.length;
 	const totalDurationMs = Math.max((totalFrames * DELTA_TIME) / SVG.DURATION_SPEED_DIVISOR, SVG.MIN_DURATION_MS);
 	const theme = Utils.getCurrentTheme(store);
-	const cellEventsByPosition = indexCellEvents(store.cellEvents);
-	const context = { store, theme, cellEventsByPosition, totalDurationMs };
+	const symbols = new Set<SpriteSymbol>();
+	const spriteRef = (sprite: SpriteSymbol) => {
+		symbols.add(sprite);
+		return `#${sprite.id}`;
+	};
+	const context = { store, theme, spriteRef, totalDurationMs };
+	const layers = SVG_LAYERS.map((layer) => layer.render(context)).join('');
 
 	let svg = `<svg width="${svgWidth}" height="${svgHeight}" xmlns="http://www.w3.org/2000/svg" shape-rendering="crispEdges" color-interpolation="sRGB">`;
 	svg += `<style>image { image-rendering: pixelated; image-rendering: -moz-crisp-edges; }</style>`;
-	svg += buildSpriteDefs(store);
+	svg += buildSpriteDefs(symbols);
 	svg += `<rect width="100%" height="100%" fill="${theme.gridBackground}"/>`;
 
-	for (const layer of SVG_LAYERS) {
-		svg += layer.render(context);
-	}
-
-	svg += '</svg>';
-	return minifySvg(svg);
+	return svg + layers + '</svg>';
 };
 
-const minifySvg = (svg: string): string =>
-	svg
-		.replace(/>\s+</g, '><')
-		.replace(/\s{2,}/g, ' ')
-		.replace(/\s\/>/g, '/>')
-		.trim();
+type BombRenderEvent = FrameWindow &
+	Position & {
+		id: number;
+		kickDirection?: Direction;
+		moves: (Position & { frameIndex: number; startFrame: number })[];
+	};
 
-const getCellAnimationData = (store: BombermanStore, x: number, y: number, eventsByPosition: Map<string, CellEvent[]>) => {
-	const totalFrames = store.gameHistory.length;
-	const initialColor = store.initialColors[x]?.[y] ?? Utils.getCurrentTheme(store).intensityColors[0];
-	const events = eventsByPosition.get(cellEventKey(x, y));
-
-	if (!events || events.length === 0) return null;
-
-	return buildFrameValueAnimation(
-		totalFrames,
-		initialColor,
-		events.map((event) => ({ frameIndex: event.frameIndex, value: event.color }))
-	);
-};
-
-type BombRenderEvent = {
-	bomb: BombState;
-	startFrame: number;
-	endFrameExclusive: number;
-	positions: string[];
-};
-
-type ItemRenderEvent = {
-	item: ItemState;
-	startFrame: number;
-	endFrameExclusive: number;
-};
-
-const collectBombs = (store: BombermanStore): BombRenderEvent[] => {
+const collectBombs = (store: BombermanStore) => {
 	const bombs = new Map<number, BombRenderEvent>();
-	const totalFrames = store.gameHistory.length;
-	for (let frameIndex = 0; frameIndex < store.gameHistory.length; frameIndex++) {
-		const frame = store.gameHistory[frameIndex];
+	store.gameHistory.forEach((frame, frameIndex) => {
 		for (const bomb of frame.bombs) {
 			const existing = bombs.get(bomb.id);
 			if (existing) {
 				existing.endFrameExclusive = frameIndex + 1;
-				existing.positions[frameIndex] = centerPosition(bomb.x, bomb.y);
+				const previousMove = existing.moves[existing.moves.length - 1];
+				const last = previousMove ?? existing;
+				const x = toSvgX(bomb.x) + CELL_SIZE / 2;
+				const y = toSvgY(bomb.y) + CELL_SIZE / 2;
+				if (last.x !== x || last.y !== y) {
+					// Hold still until a kick, then interpolate across the rolling cooldown frames.
+					const newKick = bomb.kickDirection && bomb.kickDirection !== existing.kickDirection;
+					const startFrame = newKick ? frameIndex - 1 : (previousMove?.frameIndex ?? existing.startFrame);
+					existing.moves.push({ startFrame, frameIndex, x, y });
+				}
+				existing.kickDirection = bomb.kickDirection;
 			} else {
-				const position = getInitialBombRenderPosition(bomb);
-				const positions = Array<string>(totalFrames);
-				positions[frameIndex] = position;
+				const source = bomb.kickDirection && translate(bomb, bomb.kickDirection, -1);
+				const position = source && inBounds(source) ? source : bomb;
 				bombs.set(bomb.id, {
-					bomb,
+					id: bomb.id,
+					kickDirection: bomb.kickDirection,
+					x: toSvgX(position.x) + CELL_SIZE / 2,
+					y: toSvgY(position.y) + CELL_SIZE / 2,
 					startFrame: frameIndex,
 					endFrameExclusive: frameIndex + 1,
-					positions
+					moves: []
 				});
 			}
 		}
-	}
-	for (const event of bombs.values()) {
-		let lastPosition = event.positions[event.startFrame] ?? centerPosition(event.bomb.x, event.bomb.y);
-		for (let frameIndex = 0; frameIndex < event.startFrame; frameIndex++) {
-			event.positions[frameIndex] = lastPosition;
-		}
-		for (let frameIndex = event.startFrame; frameIndex < totalFrames; frameIndex++) {
-			lastPosition = event.positions[frameIndex] ?? lastPosition;
-			event.positions[frameIndex] = lastPosition;
-		}
-	}
+	});
 	return Array.from(bombs.values());
 };
 
-const getInitialBombRenderPosition = (bomb: BombState) => {
-	if (!bomb.kickDirection) return centerPosition(bomb.x, bomb.y);
-
-	const source = getKickSourcePosition(bomb, bomb.kickDirection);
-	if (source.x < 0 || source.x >= GRID_WIDTH || source.y < 0 || source.y >= GRID_HEIGHT) {
-		return centerPosition(bomb.x, bomb.y);
-	}
-
-	return centerPosition(source.x, source.y);
-};
-
-const getKickSourcePosition = (bomb: BombState, kickDirection: Direction) => {
-	const vector = KICK_SOURCE_OFFSETS[kickDirection];
-	return {
-		x: bomb.x + vector.x,
-		y: bomb.y + vector.y
-	};
-};
-
-const KICK_SOURCE_OFFSETS: Record<Direction, { x: number; y: number }> = {
-	up: { x: 0, y: 1 },
-	down: { x: 0, y: -1 },
-	left: { x: 1, y: 0 },
-	right: { x: -1, y: 0 }
-};
+type ItemRenderEvent = FrameWindow & { item: ItemState };
 
 const collectItems = (store: BombermanStore): ItemRenderEvent[] => {
 	const items = new Map<number, ItemRenderEvent>();
@@ -395,311 +416,77 @@ const collectItems = (store: BombermanStore): ItemRenderEvent[] => {
 	return Array.from(items.values());
 };
 
-const getPlayerTimeline = (store: BombermanStore, playerId: PlayerState['id']): PlayerTimeline => {
-	const deathFrameIndex = getPlayerDeathFrameIndex(store, playerId);
+const getPlayerTimeline = (
+	store: BombermanStore,
+	playerId: PlayerState['id'],
+	spriteRef: SvgRenderContext['spriteRef']
+): PlayerTimeline => {
+	const chains = PLAYER_SPRITE_CHAINS[playerId];
 	const positions: string[] = [];
 	const opacities: string[] = [];
 	const spriteRefs: string[] = [];
-	let previousPlayer: PlayerState | undefined;
+	let previous: PlayerState | undefined;
+	let deathFrameIndex: number | null = null;
 
 	store.gameHistory.forEach((frame, frameIndex) => {
 		const player = frame.players.find((candidate) => candidate.id === playerId);
 		positions.push(player ? centerPosition(player.x, player.y) : '0 0');
+		if (previous?.alive && player && !player.alive) deathFrameIndex = frameIndex;
 
-		if (!player) {
-			opacities.push('0');
-			spriteRefs.push(getDefaultPlayerRef(playerId));
-			previousPlayer = undefined;
-			return;
-		}
-
-		if (player.alive) {
-			const moving = Boolean(previousPlayer && (previousPlayer.x !== player.x || previousPlayer.y !== player.y));
-			const cycle = PLAYER_SPRITE_CHAINS[playerId][player.direction];
+		if (player?.alive) {
+			const moving = previous && !samePosition(previous, player);
+			const cycle = chains[player.direction];
 			const spriteIndex = moving ? Math.floor(frameIndex / SVG.PLAYER_SPRITE_FRAME_INTERVAL) % cycle.length : 0;
 			opacities.push('1');
-			spriteRefs.push(toSpriteRef(cycle[spriteIndex]));
-			previousPlayer = player;
-			return;
-		}
-
-		if (deathFrameIndex === null) {
+			spriteRefs.push(spriteRef(cycle[spriteIndex]));
+		} else if (player && deathFrameIndex !== null) {
+			const deathFrame = frameIndex - deathFrameIndex;
+			opacities.push(deathFrame < chains.death.length ? '1' : '0');
+			spriteRefs.push(spriteRef(chains.death[Math.min(deathFrame, chains.death.length - 1)]));
+		} else {
 			opacities.push('0');
-			spriteRefs.push(getDefaultPlayerRef(playerId));
-			previousPlayer = player;
-			return;
+			spriteRefs.push(spriteRef(chains.down[0]));
 		}
-
-		const deathFrame = frameIndex - deathFrameIndex;
-		const deathChain = PLAYER_DEATH_SPRITE_CHAINS[playerId];
-		const deathSpriteIndex = Math.min(Math.max(deathFrame, 0), deathChain.length - 1);
-		opacities.push(deathFrame >= 0 && deathFrame < deathChain.length ? '1' : '0');
-		spriteRefs.push(toSpriteRef(deathChain[deathSpriteIndex]));
-		previousPlayer = player;
+		previous = player;
 	});
 
 	return { positions, opacities, spriteRefs };
 };
 
-const getPlayerDeathFrameIndex = (store: BombermanStore, playerId: PlayerState['id']): number | null => {
-	for (let frameIndex = 1; frameIndex < store.gameHistory.length; frameIndex++) {
-		const previousPlayer = store.gameHistory[frameIndex - 1].players.find((candidate) => candidate.id === playerId);
-		const currentPlayer = store.gameHistory[frameIndex].players.find((candidate) => candidate.id === playerId);
-
-		if (previousPlayer?.alive && currentPlayer && !currentPlayer.alive) return frameIndex;
-	}
-
-	return null;
-};
-
 const centerPosition = (x: number, y: number) => `${toSvgX(x) + CELL_SIZE / 2} ${toSvgY(y) + CELL_SIZE / 2}`;
 
-const renderBombPulse = (positions: string[], totalDurationMs: number) => {
-	const scaledWidth = Number((SVG.BOMB_WIDTH * SVG.BOMB_PULSE_SCALE).toFixed(SVG.PRECISION));
-	const scaledHeight = Number((SVG.BOMB_HEIGHT * SVG.BOMB_PULSE_SCALE).toFixed(SVG.PRECISION));
-	const scaledX = Number((SVG.BOMB_X - (scaledWidth - SVG.BOMB_WIDTH) / 2).toFixed(SVG.PRECISION));
-	const scaledY = Number((SVG.BOMB_Y - (scaledHeight - SVG.BOMB_HEIGHT) / 2).toFixed(SVG.PRECISION));
-	const ref = getDefaultBombRef();
-	const baseX = getOffsetPositionAnimation(positions, SVG.BOMB_X, 'x');
-	const baseY = getOffsetPositionAnimation(positions, SVG.BOMB_Y, 'y');
-	const scaledXAnim = getOffsetPositionAnimation(positions, scaledX, 'x');
-	const scaledYAnim = getOffsetPositionAnimation(positions, scaledY, 'y');
-
-	return [
-		`<use x="${baseX.initial}" y="${baseY.initial}" width="${SVG.BOMB_WIDTH}" height="${SVG.BOMB_HEIGHT}" href="${ref}" opacity="1">${renderPositionAttributeAnimation('x', baseX.animation, totalDurationMs)}${renderPositionAttributeAnimation('y', baseY.animation, totalDurationMs)}<animate attributeName="opacity" calcMode="discrete" dur="${SVG.BOMB_PULSE_DURATION_MS}ms" repeatCount="indefinite" keyTimes="0;0.5;1" values="1;0;1"/></use>`,
-		`<use x="${scaledXAnim.initial}" y="${scaledYAnim.initial}" width="${scaledWidth}" height="${scaledHeight}" href="${ref}" opacity="0">${renderPositionAttributeAnimation('x', scaledXAnim.animation, totalDurationMs)}${renderPositionAttributeAnimation('y', scaledYAnim.animation, totalDurationMs)}<animate attributeName="opacity" calcMode="discrete" dur="${SVG.BOMB_PULSE_DURATION_MS}ms" repeatCount="indefinite" keyTimes="0;0.5;1" values="0;1;0"/></use>`
-	].join('');
-};
-
-const getOffsetPositionAnimation = (positions: string[], offset: number, axis: 'x' | 'y') => {
-	const axisIndex = axis === 'x' ? 0 : 1;
-	const values = positions.map((position) => {
-		const coordinate = Number(position.split(' ')[axisIndex] ?? 0);
-		return `${Number((coordinate + offset).toFixed(SVG.PRECISION))}`;
-	});
-	return {
-		initial: values[0] ?? `${offset}`,
-		animation: buildChangingValuesAnimation(values)
-	};
-};
-
-const renderPositionAttributeAnimation = (
-	attributeName: 'x' | 'y',
-	animation: ReturnType<typeof buildChangingValuesAnimation>,
-	totalDurationMs: number
-) =>
-	animation
-		? `<animate attributeName="${attributeName}" calcMode="linear" dur="${totalDurationMs}ms" repeatCount="indefinite" keyTimes="${animation.keyTimes}" values="${animation.values}"/>`
-		: '';
-
-const renderExplosionAnimation = (store: BombermanStore, explosion: ExplosionEvent, totalDurationMs: number) => {
-	const totalFrames = store.gameHistory.length;
-	let svg = '';
-
-	for (let elapsedFrame = 0; elapsedFrame < explosion.remainingFrames; elapsedFrame++) {
-		const startFrame = explosion.frameIndex + elapsedFrame;
-		const endFrameExclusive = startFrame + 1;
-		if (startFrame >= totalFrames) break;
-
-		const opacityAnim = buildValueWindowAnimation(
-			totalFrames,
-			startFrame,
-			Math.min(endFrameExclusive, totalFrames),
-			`${SVG.EXPLOSION_OPACITY}`
-		);
-		const initialOpacity = startFrame === 0 ? `${SVG.EXPLOSION_OPACITY}` : '0';
-
-		svg += `<g opacity="${initialOpacity}">`;
-		svg += `<use href="#${getExplosionShapeId(explosion, elapsedFrame)}" transform="translate(${centerPosition(explosion.x, explosion.y)})"/>`;
-		if (opacityAnim) {
-			svg += `<animate attributeName="opacity" calcMode="discrete" dur="${totalDurationMs}ms" repeatCount="indefinite" keyTimes="${opacityAnim.keyTimes}" values="${opacityAnim.values}"/>`;
+const renderBombPulse = ({ store, totalDurationMs, spriteRef }: SvgRenderContext, bomb?: BombRenderEvent) => {
+	const coordinate = (value: number) => String(Number(value.toFixed(SVG.PRECISION)));
+	const positionAnimation = (axis: 'x' | 'y', offset: number) => {
+		if (!bomb) return '';
+		const initial = coordinate(bomb[axis] + offset);
+		const changes: FrameValueChange[] = [];
+		let previous = { frameIndex: 0, value: initial };
+		for (const move of bomb.moves) {
+			const value = coordinate(move[axis] + offset);
+			if (value === previous.value) continue;
+			if (move.startFrame > previous.frameIndex) changes.push({ frameIndex: move.startFrame, value: previous.value });
+			previous = { frameIndex: move.frameIndex, value };
+			changes.push(previous);
 		}
-		svg += `</g>`;
-	}
-
-	return svg;
-};
-
-const renderExplosionShape = (animation: BlastAnimationContext) => {
-	const { explosion } = animation;
-	const arms = getExplosionArmLengths(explosion);
-	const activeArms = (
-		[
-			['left', arms.left],
-			['right', arms.right],
-			['up', arms.up],
-			['down', arms.down]
-		] as [BlastDirection, number][]
-	).filter(([, length]) => length > 0);
-
-	return [
-		...activeArms.map(([direction, length]) => renderBlastArmBody(animation, direction, length)),
-		...renderBlastCenterConnectors(animation, arms),
-		...activeArms.map(([direction, length]) => {
-			const endPosition = getExplosionArmOffset(direction, length);
-			return renderBlastSprite('end', endPosition.x, endPosition.y, direction, animation);
-		}),
-		renderBlastSprite('center', 0, 0, 'right', animation)
-	].join('');
-};
-
-const getExplosionArmOffset = (direction: BlastDirection, distance: number) => {
-	switch (direction) {
-		case 'left':
-			return { x: -distance, y: 0 };
-		case 'right':
-			return { x: distance, y: 0 };
-		case 'up':
-			return { x: 0, y: -distance };
-		case 'down':
-			return { x: 0, y: distance };
-	}
-};
-
-const renderBlastSprite = (kind: BlastSpriteKind, x: number, y: number, direction: BlastDirection, animation: BlastAnimationContext) => {
-	const placement = getBlastPlacement(kind, x, y, direction);
-	const rotation = placement.degrees === 0 ? '' : ` transform="rotate(${placement.degrees} ${placement.centerX} ${placement.centerY})"`;
-	return `<use x="${placement.x}" y="${placement.y}" width="${placement.width}" height="${placement.height}" href="${getStaticBlastRef(kind, animation)}"${rotation}/>`;
-};
-
-const renderBlastArmBody = (animation: BlastAnimationContext, direction: BlastDirection, length: number) => {
-	const placement = getBlastArmBodyPlacement(direction, length);
-	const rotation = placement.degrees === 0 ? '' : ` transform="rotate(${placement.degrees} ${placement.centerX} ${placement.centerY})"`;
-	return `<use x="${placement.x}" y="${placement.y}" width="${placement.width}" height="${placement.height}" href="${getStaticBlastRef('segment', animation)}"${rotation}/>`;
-};
-
-const getBlastPlacement = (kind: BlastSpriteKind, x: number, y: number, direction: BlastDirection) => {
-	const cellStep = CELL_SIZE + GAP_SIZE;
-	const cellCenterX = x * cellStep;
-	const cellCenterY = y * cellStep;
-	const cellX = cellCenterX - CELL_SIZE / 2;
-	const cellY = cellCenterY - CELL_SIZE / 2;
-
-	if (kind === 'center') {
-		const size = SVG.BLAST_THICKNESS;
-		return {
-			x: cellCenterX - size / 2,
-			y: cellCenterY - size / 2,
-			width: size,
-			height: size,
-			centerX: cellCenterX,
-			centerY: cellCenterY,
-			degrees: 0
-		};
-	}
-
-	const axisLength = CELL_SIZE;
-	const thickness = SVG.BLAST_THICKNESS;
-
-	switch (direction) {
-		case 'left':
-			return {
-				x: cellX,
-				y: cellCenterY - thickness / 2,
-				width: axisLength,
-				height: thickness,
-				centerX: cellX + axisLength / 2,
-				centerY: cellCenterY,
-				degrees: 180
-			};
-		case 'right':
-			return {
-				x: cellX,
-				y: cellCenterY - thickness / 2,
-				width: axisLength,
-				height: thickness,
-				centerX: cellX + axisLength / 2,
-				centerY: cellCenterY,
-				degrees: 0
-			};
-		case 'up':
-			return {
-				x: cellCenterX - axisLength / 2,
-				y: cellCenterY - thickness / 2,
-				width: axisLength,
-				height: thickness,
-				centerX: cellCenterX,
-				centerY: cellCenterY,
-				degrees: -90
-			};
-		case 'down':
-			return {
-				x: cellCenterX - axisLength / 2,
-				y: cellCenterY - thickness / 2,
-				width: axisLength,
-				height: thickness,
-				centerX: cellCenterX,
-				centerY: cellCenterY,
-				degrees: 90
-			};
-	}
-};
-
-const renderBlastCenterConnectors = (animation: BlastAnimationContext, arms: ReturnType<typeof getExplosionArmLengths>) => {
-	const connectors: string[] = [];
-	if (arms.left > 0 || arms.right > 0) connectors.push(renderBlastCenterConnector(animation, 'horizontal'));
-	if (arms.up > 0 || arms.down > 0) connectors.push(renderBlastCenterConnector(animation, 'vertical'));
-	return connectors;
-};
-
-const renderBlastCenterConnector = (animation: BlastAnimationContext, axis: 'horizontal' | 'vertical') => {
-	const placement = getBlastCenterConnectorPlacement(axis);
-	const rotation = placement.degrees === 0 ? '' : ` transform="rotate(${placement.degrees} ${placement.centerX} ${placement.centerY})"`;
-	return `<use x="${placement.x}" y="${placement.y}" width="${placement.width}" height="${placement.height}" href="${getStaticBlastRef('segment', animation)}"${rotation}/>`;
-};
-
-const getBlastCenterConnectorPlacement = (axis: 'horizontal' | 'vertical') => {
-	const cellX = -CELL_SIZE / 2;
-	const cellY = -CELL_SIZE / 2;
-	const cellCenterX = 0;
-	const cellCenterY = 0;
-	const thickness = SVG.BLAST_THICKNESS;
-
-	return {
-		x: cellX,
-		y: cellCenterY - thickness / 2,
-		width: CELL_SIZE,
-		height: thickness,
-		centerX: cellCenterX,
-		centerY: cellCenterY,
-		degrees: axis === 'horizontal' ? 0 : 90
+		const animation = buildFrameValueAnimation(store.gameHistory.length, initial, changes);
+		return animate(axis, animation, totalDurationMs, 'linear');
 	};
-};
-
-const getBlastArmBodyPlacement = (direction: BlastDirection, length: number) => {
-	const originCenterX = 0;
-	const originCenterY = 0;
-	const cellStep = CELL_SIZE + GAP_SIZE;
-	const end = getExplosionArmOffset(direction, length);
-	const endCenterX = end.x * cellStep;
-	const endCenterY = end.y * cellStep;
-	const thickness = SVG.BLAST_THICKNESS;
-
-	if (direction === 'left' || direction === 'right') {
-		const left = Math.min(originCenterX, endCenterX);
-		const right = Math.max(originCenterX, endCenterX);
-		return {
-			x: left,
-			y: originCenterY - thickness / 2,
-			width: right - left,
-			height: thickness,
-			centerX: (left + right) / 2,
-			centerY: originCenterY,
-			degrees: direction === 'left' ? 180 : 0
-		};
-	}
-
-	const top = Math.min(originCenterY, endCenterY);
-	const bottom = Math.max(originCenterY, endCenterY);
-	return {
-		x: originCenterX - (bottom - top) / 2,
-		y: (top + bottom) / 2 - thickness / 2,
-		width: bottom - top,
-		height: thickness,
-		centerX: originCenterX,
-		centerY: (top + bottom) / 2,
-		degrees: direction === 'up' ? -90 : 90
+	const sprite = (scale: number, active: boolean) => {
+		const width = SVG.BOMB_WIDTH * scale;
+		const height = SVG.BOMB_HEIGHT * scale;
+		const x = SVG.BOMB_X - (width - SVG.BOMB_WIDTH) / 2;
+		const y = SVG.BOMB_Y - (height - SVG.BOMB_HEIGHT) / 2;
+		const pulse = { keyTimes: '0;0.5;1', values: active ? '1;0;1' : '0;1;0' };
+		return (
+			`<use x="${coordinate((bomb?.x ?? 0) + x)}" y="${coordinate((bomb?.y ?? 0) + y)}" width="${coordinate(width)}" height="${coordinate(height)}" href="${spriteRef(BOMB_SPRITE)}" opacity="${active ? 1 : 0}">` +
+			positionAnimation('x', x) +
+			positionAnimation('y', y) +
+			animate('opacity', pulse, SVG.BOMB_PULSE_DURATION_MS) +
+			'</use>'
+		);
 	};
+	return sprite(1, true) + sprite(SVG.BOMB_PULSE_SCALE, false);
 };
 
 const getExplosionArmLengths = (explosion: ExplosionEvent) => {
@@ -722,86 +509,21 @@ const getExplosionArmLengths = (explosion: ExplosionEvent) => {
 	return { left, right, up, down };
 };
 
-const indexCellEvents = (events: CellEvent[]) => {
-	const eventsByPosition = new Map<string, CellEvent[]>();
-	for (const event of events) {
-		const key = cellEventKey(event.x, event.y);
-		const cellEvents = eventsByPosition.get(key);
-		if (cellEvents) {
-			cellEvents.push(event);
-		} else {
-			eventsByPosition.set(key, [event]);
-		}
+const buildSpriteDefs = (symbols: Set<SpriteSymbol>) => {
+	// Left and right walking frames use the same PNG, mirrored around its centre.
+	const images = new Map<SpriteFrame, string>();
+	let defs = '';
+	for (const { id, frame, flipX, preserveAspectRatio } of symbols) {
+		const { width, height, data } = frame;
+		const imageId = images.get(frame);
+		const image = imageId ? `<use href="#${imageId}"/>` : `<image id="${id}-img" width="${width}" height="${height}" href="${data}"/>`;
+		if (!imageId) images.set(frame, `${id}-img`);
+		defs += `<symbol id="${id}" viewBox="0 0 ${width} ${height}" overflow="visible"${preserveAspectRatio ? ' preserveAspectRatio="none"' : ''}>`;
+		defs += flipX ? `<g transform="translate(${width} 0) scale(-1 1)">${image}</g>` : image;
+		defs += '</symbol>';
 	}
-	return eventsByPosition;
+	return `<defs>${defs}</defs>`;
 };
-
-const cellEventKey = (x: number, y: number) => `${x}:${y}`;
-
-const getExplosionShapeId = (explosion: ExplosionEvent, spriteFrameIndex: number) => {
-	const arms = getExplosionArmLengths(explosion);
-	return `bm-explosion-shape-${normalizeBlastFrameIndex(spriteFrameIndex)}-${arms.left}-${arms.right}-${arms.up}-${arms.down}`;
-};
-
-const normalizeBlastFrameIndex = (spriteFrameIndex: number) => spriteFrameIndex % BLAST_SPRITES.center.length;
-
-const getStaticBlastRef = (kind: BlastSpriteKind, { spriteFrameIndex }: BlastAnimationContext) => {
-	const cycle = BLAST_SPRITES[kind];
-	return toSpriteRef(cycle[spriteFrameIndex % cycle.length]);
-};
-
-const buildSpriteDefs = (store: BombermanStore) => {
-	const symbols = new Map<string, SpriteSymbol>();
-	for (const playerChains of Object.values(PLAYER_SPRITE_CHAINS)) {
-		for (const cycle of Object.values(playerChains)) {
-			for (const sprite of cycle) symbols.set(sprite.id, sprite);
-		}
-	}
-	for (const cycle of Object.values(PLAYER_DEATH_SPRITE_CHAINS)) {
-		for (const sprite of cycle) symbols.set(sprite.id, sprite);
-	}
-	symbols.set(BOMB_SPRITE.id, BOMB_SPRITE);
-	for (const cycle of Object.values(BLAST_SPRITES)) {
-		for (const sprite of cycle) symbols.set(sprite.id, sprite);
-	}
-	for (const sprite of Object.values(ITEM_SPRITES)) symbols.set(sprite.id, sprite);
-
-	const spriteDefs = Array.from(symbols.entries())
-		.map(
-			([
-				id,
-				sprite
-			]) => `<symbol id="${id}" viewBox="0 0 ${sprite.frame.width} ${sprite.frame.height}" overflow="visible"${sprite.preserveAspectRatio ? ` preserveAspectRatio="${sprite.preserveAspectRatio}"` : ''}>
-				<image width="${sprite.frame.width}" height="${sprite.frame.height}" href="${sprite.frame.data}" preserveAspectRatio="xMidYMid meet" style="image-rendering: pixelated;"${sprite.flipX ? ` transform="translate(${sprite.frame.width} 0) scale(-1 1)"` : ''}/>
-			</symbol>`
-		)
-		.join('');
-
-	return `<defs>${spriteDefs}${buildExplosionShapeDefs(store)}</defs>`;
-};
-
-const buildExplosionShapeDefs = (store: BombermanStore) => {
-	const shapeDefs = new Map<string, string>();
-
-	for (const explosion of store.explosionEvents) {
-		for (let elapsedFrame = 0; elapsedFrame < explosion.remainingFrames; elapsedFrame++) {
-			const spriteFrameIndex = normalizeBlastFrameIndex(elapsedFrame);
-			const id = getExplosionShapeId(explosion, spriteFrameIndex);
-			if (shapeDefs.has(id)) continue;
-			shapeDefs.set(id, `<g id="${id}">${renderExplosionShape({ explosion, spriteFrameIndex })}</g>`);
-		}
-	}
-
-	return Array.from(shapeDefs.values()).join('');
-};
-
-const toSpriteRef = (sprite: SpriteSymbol) => `#${sprite.id}`;
-
-const getDefaultPlayerRef = (playerId: PlayerState['id']) => toSpriteRef(PLAYER_SPRITE_CHAINS[playerId].down[0]);
-
-const getDefaultBombRef = () => toSpriteRef(BOMB_SPRITE);
-
-const getItemRef = (type: ItemState['type']) => toSpriteRef(ITEM_SPRITES[type]);
 
 export const Renderer = {
 	generateAnimatedSVG

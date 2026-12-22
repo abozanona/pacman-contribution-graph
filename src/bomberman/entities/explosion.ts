@@ -1,6 +1,6 @@
 import { BombermanStore, ExplosionModel, PlayerId, Position } from '../types';
 import { GameState } from '../core/state';
-import { GridPosition } from '../core/board';
+import { samePosition } from '../core/board';
 
 export class Explosion implements ExplosionModel {
 	static isActiveAt(store: BombermanStore, position: Position, ownerId?: PlayerId): boolean {
@@ -26,8 +26,7 @@ export class Explosion implements ExplosionModel {
 	}
 
 	contains(position: Position) {
-		const target = GridPosition.from(position);
-		return this.affectedCells.some((cell) => target.equals(cell));
+		return this.affectedCells.some((cell) => samePosition(cell, position));
 	}
 
 	markPlayerHit(playerId: PlayerId) {

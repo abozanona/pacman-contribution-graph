@@ -1,6 +1,6 @@
 import { Utils } from '../../shared/utils/utils';
 import { BombModel, BombermanStore, ExplosionModel, PlayerId, Position } from '../types';
-import { GridPosition } from './board';
+import { samePosition } from './board';
 
 export class GameState {
 	static from(store: BombermanStore) {
@@ -47,8 +47,7 @@ export class GameState {
 	}
 
 	findBombAt(position: Position): BombModel | undefined {
-		const target = GridPosition.from(position);
-		return this.store.bombs.find((bomb) => !bomb.exploded && target.equals(bomb));
+		return this.store.bombs.find((bomb) => !bomb.exploded && samePosition(bomb, position));
 	}
 
 	activeExplosionAt(position: Position, ownerId?: PlayerId) {
@@ -61,10 +60,9 @@ export class GameState {
 		return this.store.players.find((candidate) => candidate.id !== playerId && candidate.alive);
 	}
 
-	clearContributionCell(position: Position) {
-		const target = GridPosition.from(position);
+	clearContributionCell({ x, y }: Position) {
 		const theme = Utils.getCurrentTheme(this.store);
-		this.store.grid[target.x][target.y] = {
+		this.store.grid[x][y] = {
 			commitsCount: 0,
 			level: 'NONE',
 			color: theme.intensityColors[0]
@@ -72,12 +70,11 @@ export class GameState {
 		return theme.intensityColors[0];
 	}
 
-	recordCellDestroyed(position: Position, color: string) {
-		const target = GridPosition.from(position);
+	recordCellDestroyed({ x, y }: Position, color: string) {
 		this.store.cellEvents.push({
 			frameIndex: this.store.gameHistory.length,
-			x: target.x,
-			y: target.y,
+			x,
+			y,
 			color
 		});
 		this.store.config.pointsIncreasedCallback(this.store.cellEvents.length);

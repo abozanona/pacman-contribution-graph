@@ -1,14 +1,17 @@
-import { AttackSide, BombModel, BombermanStore, PlayerModel, Position, RoutePreference } from '../types';
-import { BOMB_FUSE_FRAMES } from './constants';
+import { AttackSide, BombermanStore, PlayerModel, Position, RoutePreference } from '../types';
+import { PATH_BLAST_COST } from './constants';
 import { Bomb } from '../entities/bomb';
-import { Explosion } from '../entities/explosion';
-import { Player } from '../entities/player';
-import { getAdjacentPositions, isContributionCell, isEmptyCell, isPassableCell, manhattan, positionKey, samePosition } from './board';
-import { AI, PATH_BLAST_COST } from './constants';
+import { CELL_COUNT, cellIndex, getAdjacentPositions, isContributionCell, isEmptyCell, manhattan, samePosition } from './board';
+import { forecastHazards } from './hazards';
+import { GameState } from './state';
 
-export type RouteStep = { firstStep: Position | null; distance: number };
-export type EstimatedRoute = RouteStep & { cost: number; blastedCells: number };
-type WeightedRouteStep = EstimatedRoute & { position: Position };
+export type Route = {
+	position: Position;
+	firstStep: Position | null;
+	distance: number;
+	previous: Route | null;
+};
+
 export type PathOptions = {
 	avoidFirstStep?: Position | null;
 	attackSide?: AttackSide;
@@ -23,13 +26,8 @@ export const getPreviousPlayerPosition = (store: BombermanStore, playerId: Playe
 	return previousPlayer ? { x: previousPlayer.x, y: previousPlayer.y } : null;
 };
 
-export const isBacktrackingStep = (store: BombermanStore, player: PlayerModel, next: Position) => {
-	const previousPosition = getPreviousPlayerPosition(store, player.id);
-	return Boolean(previousPosition && samePosition(previousPosition, next));
-};
-
-export const sortPathOptions = <T extends Position>(positions: T[], options: PathOptions): T[] =>
-	positions.sort((a, b) => {
+export const sortPathOptions = <T extends Position>(positions: readonly T[], options: PathOptions): T[] =>
+	[...positions].sort((a, b) => {
 		const aBacktracks = options.avoidFirstStep && samePosition(a, options.avoidFirstStep) ? 1 : 0;
 		const bBacktracks = options.avoidFirstStep && samePosition(b, options.avoidFirstStep) ? 1 : 0;
 		if (aBacktracks !== bBacktracks) return aBacktracks - bBacktracks;
@@ -60,213 +58,92 @@ const attackSideRank = (position: Position, options: PathOptions) => {
 	return position.x >= options.target.x ? 0 : 1;
 };
 
-export const findPathToTarget = (
-	store: BombermanStore,
-	start: Position,
-	isTarget: (position: Position) => boolean,
-	options: PathOptions = {}
-): RouteStep | null => {
-	const visited = new Set([positionKey(start)]);
-	const queue: { position: Position; firstStep: Position | null; distance: number }[] = [
-		{ position: start, firstStep: null, distance: 0 }
-	];
-	let queueHead = 0;
+// One breadth-first search supplies the nearest items, the chase path and possible bomb sites.
+// Only the first step needs a tie-breaker, since the player plans again after each move.
+export const findRoutes = (store: BombermanStore, player: PlayerModel, target: Position, danger: Int16Array) => {
+	const visited = new Uint8Array(CELL_COUNT);
+	visited[cellIndex(player)] = 1;
+	const routes: Route[] = [{ position: player, firstStep: null, distance: 0, previous: null }];
+	const firstSteps = sortPathOptions(getAdjacentPositions(player), {
+		origin: player,
+		avoidFirstStep: getPreviousPlayerPosition(store, player.id),
+		attackSide: player.attackSide,
+		routePreference: player.routePreference,
+		target: player.routePreference || player.attackSide ? target : undefined
+	});
 
-	while (queueHead < queue.length) {
-		const current = queue[queueHead++];
-		if (current.firstStep && isTarget(current.position)) {
-			return {
-				firstStep: current.firstStep,
-				distance: current.distance
-			};
+	for (let head = 0; head < routes.length; head++) {
+		const current = routes[head];
+		for (const next of head === 0 ? firstSteps : getAdjacentPositions(current.position)) {
+			const index = cellIndex(next);
+			if (visited[index] || danger[index] || !isEmptyCell(store, next)) continue;
+			visited[index] = 1;
+			routes.push({ position: next, distance: current.distance + 1, firstStep: current.firstStep ?? next, previous: current });
 		}
-
-		const nextPositions = sortPathOptions(
-			getAdjacentPositions(current.position),
-			current.firstStep
-				? {
-						attackSide: options.attackSide,
-						origin: current.position,
-						routePreference: options.routePreference,
-						target: options.target
-					}
-				: { ...options, origin: current.position }
-		);
-		for (const next of nextPositions) {
-			const key = positionKey(next);
-			if (visited.has(key) || !isPassableCell(store, next)) continue;
-
-			visited.add(key);
-			queue.push({
-				position: next,
-				firstStep: current.firstStep ?? { x: next.x, y: next.y },
-				distance: current.distance + 1
-			});
-		}
+		// All nearer items and bomb sites are known by the time we reach the opponent.
+		if (samePosition(current.position, target)) return { routes, direct: current };
 	}
-
-	return null;
+	return { routes, direct: undefined };
 };
 
-export const estimateFastestRoute = (
-	store: BombermanStore,
-	start: Position,
-	target: Position,
-	openedCells: Set<string> = new Set()
-): EstimatedRoute | null => {
-	const queue: WeightedRouteStep[] = [{ position: start, firstStep: null, distance: 0, cost: 0, blastedCells: 0 }];
-	const bestCosts = new Map<string, number>([[positionKey(start), 0]]);
-
-	while (queue.length > 0) {
-		const current = takeLowestCostRoute(queue, target);
-
-		if (current.firstStep && samePosition(current.position, target)) {
-			return {
-				firstStep: current.firstStep,
-				distance: current.distance,
-				cost: current.cost,
-				blastedCells: current.blastedCells
-			};
-		}
-
-		for (const next of getAdjacentPositions(current.position)) {
-			if (Bomb.findAt(store, next) || Explosion.isActiveAt(store, next)) continue;
-
-			const key = positionKey(next);
-			const opened = openedCells.has(key);
-			const contribution = isContributionCell(store, next) && !opened;
-			const walkable = isEmptyCell(store, next) || opened || contribution || samePosition(next, target);
-			if (!walkable) continue;
-
-			const stepCost = contribution ? PATH_BLAST_COST : 1;
-			const nextCost = current.cost + stepCost;
-			const previousBest = bestCosts.get(key);
-			if (previousBest !== undefined && previousBest <= nextCost) continue;
-
-			bestCosts.set(key, nextCost);
-			queue.push({
-				position: { x: next.x, y: next.y },
-				firstStep: current.firstStep ?? { x: next.x, y: next.y },
-				distance: current.distance + 1,
-				cost: nextCost,
-				blastedCells: current.blastedCells + (contribution ? 1 : 0)
-			});
-		}
-	}
-
-	return null;
-};
-
-const takeLowestCostRoute = (queue: WeightedRouteStep[], target: Position) => {
-	let bestIndex = 0;
-	for (let index = 1; index < queue.length; index++) {
-		const best = queue[bestIndex];
-		const candidate = queue[index];
-		const costDiff = candidate.cost - best.cost;
-		const heuristicDiff = manhattan(candidate.position, target) - manhattan(best.position, target);
-		if (costDiff < 0 || (costDiff === 0 && heuristicDiff < 0)) bestIndex = index;
-	}
-	return queue.splice(bestIndex, 1)[0];
-};
-
-export const findEscapeStep = (store: BombermanStore, player: PlayerModel): Position | null => {
-	const maxDepth = Math.max(BOMB_FUSE_FRAMES, AI.ESCAPE_MIN_SEARCH_DEPTH);
-	const queue: { position: Position; firstStep: Position | null; depth: number }[] = [{ position: player, firstStep: null, depth: 0 }];
-	const visited = new Set([positionKey(player)]);
-	let queueHead = 0;
-
-	while (queueHead < queue.length) {
-		const current = queue[queueHead++];
-		if (current.firstStep && player.isSafeStandingCell(store, current.position)) return current.firstStep;
-		if (current.depth >= maxDepth) continue;
-
-		const nextPositions = getAdjacentPositions(current.position).sort((a, b) => {
-			const aThreats = Bomb.threateningAt(store, a, player.id).length;
-			const bThreats = Bomb.threateningAt(store, b, player.id).length;
-			return aThreats - bThreats;
-		});
-
-		for (const next of nextPositions) {
-			const key = positionKey(next);
-			if (visited.has(key) || !isEmptyCell(store, next) || Bomb.findAt(store, next) || Explosion.isActiveAt(store, next, player.id))
-				continue;
-
-			const nextDepth = current.depth + 1;
-			const explodesBeforeNextMove = Bomb.threateningAt(store, next, player.id).some((bomb) => bomb.timer <= nextDepth);
-			if (explodesBeforeNextMove) continue;
-
-			visited.add(key);
-			queue.push({
-				position: next,
-				firstStep: current.firstStep ?? { x: next.x, y: next.y },
-				depth: nextDepth
-			});
-		}
-	}
-
-	return null;
-};
-
-export const findReachableBombOrigins = (store: BombermanStore, player: PlayerModel): (RouteStep & { position: Position })[] => {
-	const visited = new Set([positionKey(player)]);
-	const queue: (RouteStep & { position: Position })[] = [{ position: player, firstStep: null, distance: 0 }];
-	const origins: (RouteStep & { position: Position })[] = [];
-	const previousPosition = getPreviousPlayerPosition(store, player.id);
-	let queueHead = 0;
-
-	while (queueHead < queue.length) {
-		const current = queue[queueHead++];
-		origins.push(current);
-
-		const nextPositions = sortPathOptions(
-			getAdjacentPositions(current.position),
-			current.firstStep
-				? {
-						attackSide: player.attackSide,
-						origin: current.position,
-						routePreference: player.routePreference,
-						target: player
-					}
-				: {
-						attackSide: player.attackSide,
-						avoidFirstStep: previousPosition,
-						origin: current.position,
-						routePreference: player.routePreference,
-						target: player
-					}
-		);
-		for (const next of nextPositions) {
-			const key = positionKey(next);
-			if (visited.has(key) || !isPassableCell(store, next) || player.isOwnExplosionDangerCell(store, next)) {
-				continue;
+// Reverse Dijkstra. Entering a block costs PATH_BLAST_COST, walking costs 1. Each result
+// excludes the cost of entering that cell, so a newly opened block only costs the walk to it.
+export const costsToTarget = (store: BombermanStore, target: Position) => {
+	const costs = new Float64Array(CELL_COUNT).fill(Infinity);
+	costs[cellIndex(target)] = 0;
+	const buckets: Position[][] = [[target]];
+	for (let cost = 0; cost < buckets.length; cost++) {
+		if (!buckets[cost]) continue;
+		for (const current of buckets[cost]) {
+			if (costs[cellIndex(current)] !== cost) continue;
+			const nextCost = cost + (isContributionCell(store, current) ? PATH_BLAST_COST : 1);
+			for (const neighbor of getAdjacentPositions(current)) {
+				const index = cellIndex(neighbor);
+				if (costs[index] <= nextCost) continue;
+				costs[index] = nextCost;
+				(buckets[nextCost] ??= []).push(neighbor);
 			}
-
-			visited.add(key);
-			queue.push({
-				position: { x: next.x, y: next.y },
-				firstStep: current.firstStep ?? { x: next.x, y: next.y },
-				distance: current.distance + 1
-			});
 		}
 	}
-
-	return origins;
+	return costs;
 };
 
-export const canEscapeAfterPlantingBombAt = (store: BombermanStore, player: PlayerModel, position: Position) => {
-	if (!isEmptyCell(store, position) || Bomb.findAt(store, position)) return false;
+export const findEscapeStep = (
+	store: BombermanStore,
+	player: PlayerModel,
+	danger: Int16Array,
+	start: Position = player
+): Position | null => {
+	const opponent = GameState.from(store).aliveOpponentOf(player.id);
+	let fallback: Position | null = null;
+	const visited = new Uint8Array(CELL_COUNT);
+	visited[cellIndex(start)] = 1;
+	const queue = [{ position: start, firstStep: start, distance: 0 }];
 
-	const virtualBomb: BombModel = new Bomb(-1, player.id, position.x, position.y, player.blastRange, BOMB_FUSE_FRAMES, false);
-	const virtualPlayer = Player.fromState({ ...player, x: position.x, y: position.y });
-
-	store.bombs.push(virtualBomb);
-	try {
-		return Boolean(findEscapeStep(store, virtualPlayer));
-	} finally {
-		store.bombs.pop();
+	for (let head = 0; head < queue.length; head++) {
+		const current = queue[head];
+		const distance = current.distance + 1;
+		const neighbors = getAdjacentPositions(current.position);
+		// Prefer a separate escape lane, but keep the occupied square as a last resort.
+		const steps = head === 0 && opponent ? sortPathOptions(neighbors, { avoidFirstStep: opponent }) : neighbors;
+		for (const next of steps) {
+			const index = cellIndex(next);
+			if (visited[index] || !isEmptyCell(store, next)) continue;
+			visited[index] = 1;
+			const firstStep = head === 0 ? next : current.firstStep;
+			// Bombs tick before the next move. A threatened cell is only usable in transit.
+			if (!danger[index]) {
+				if (!opponent || (!samePosition(firstStep, opponent) && !samePosition(next, opponent))) return firstStep;
+				fallback ??= firstStep;
+			}
+			if (danger[index] > distance) queue.push({ position: next, firstStep, distance });
+		}
 	}
+	return fallback;
 };
 
-export const canEscapeAfterPlantingBomb = (store: BombermanStore, player: PlayerModel) => {
-	return canEscapeAfterPlantingBombAt(store, player, player);
+export const escapeAfterPlanting = (store: BombermanStore, player: PlayerModel, position: Position) => {
+	if (!isEmptyCell(store, position) || Bomb.findAt(store, position)) return null;
+	const bomb = new Bomb(-1, player.id, position.x, position.y, player.blastRange);
+	return findEscapeStep(store, player, forecastHazards(store, [...store.bombs, bomb]), position);
 };

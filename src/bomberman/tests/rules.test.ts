@@ -177,6 +177,94 @@ describe('Bomberman spawn handling', () => {
 });
 
 describe('Bomberman movement AI', () => {
+	it('escapes an enemy fuse before chasing an item and avoids active enemy fire', () => {
+		const store = createStore();
+		store.grid = createEmptyGrid();
+		const player = createPlayer({ x: 1, y: 1 });
+		store.players = [player, createPlayer({ id: 2, x: 5, y: 1 })];
+		store.bombs = [new Bomb(0, 2, 0, 1, 2, 1)];
+		store.activeExplosions = [createExplosion({ ownerId: 2, affectedCells: [{ x: 1, y: 0 }] })];
+		store.items = [createItem({ x: 2, y: 1 })];
+
+		new AiController(store, player).movePlayer(true);
+
+		expect(player).toMatchObject({ x: 1, y: 2, bombsPlaced: 0 });
+	});
+
+	it('rejects a counterattack when a chain would explode before the second escape step', () => {
+		const store = createStore();
+		store.grid = createEmptyGrid();
+		const player = createPlayer({ x: 1, y: 0 });
+		store.players = [player, createPlayer({ id: 2, x: 1, y: 1 })];
+		const enemy = new Bomb(1, 2, 2, 0, 1, 1);
+		store.bombs = [enemy];
+		store.grid[3][0] = createCell(1);
+		store.config.pointsIncreasedCallback = jest.fn();
+		const ai = new AiController(store, player);
+
+		expect(ai.shouldPlaceBomb()).toBe(false);
+		enemy.timer = 3;
+		expect(ai.shouldPlaceBomb()).toBe(true);
+		expect(store.config.pointsIncreasedCallback).not.toHaveBeenCalled();
+		expect(store.grid[3][0]).toEqual(createCell(1));
+		expect(store.bombs).toEqual([enemy]);
+		expect(enemy).toMatchObject({ timer: 3, exploded: false });
+		expect(store.cellEvents).toHaveLength(0);
+		expect(store.explosionEvents).toHaveLength(0);
+		expect(store.players.every((p) => p.alive)).toBe(true);
+	});
+
+	it('anticipates the last roll before detonation without ticking the real bomb', () => {
+		const store = createStore();
+		store.grid = createEmptyGrid();
+		const player = createPlayer({ x: 3, y: 1 });
+		store.players = [player, createPlayer({ id: 2, x: 6, y: 1 })];
+		const bomb = new Bomb(0, 2, 1, 1, 1, 1, false, 'right', 1);
+		store.bombs = [bomb];
+
+		new AiController(store, player).movePlayer();
+
+		expect(player).toMatchObject({ x: 3, y: 0 });
+		expect(bomb).toMatchObject({ x: 1, y: 1, timer: 1, kickMoveCooldown: 1 });
+	});
+
+	it('takes a safe detour around a threatened chase step instead of stopping', () => {
+		const store = createStore();
+		store.grid = createEmptyGrid();
+		const player = createPlayer({ x: 1, y: 0, routePreference: 'horizontal-first' });
+		store.players = [player, createPlayer({ id: 2, x: 4, y: 0 })];
+		store.bombs = [new Bomb(0, 2, 2, 1, 1, 1)];
+
+		new AiController(store, player).movePlayer();
+
+		expect(player).toMatchObject({ x: 0, y: 0 });
+	});
+
+	it('keeps collecting useful upgrades after acquiring the kick ability', () => {
+		const store = createStore();
+		store.grid = createEmptyGrid();
+		const player = createPlayer({ canKickBombs: true });
+		store.players = [player, createPlayer({ id: 2, x: 4, y: 0 })];
+		store.items = [createItem({ type: 'bomb-kick', x: 1, y: 0 }), createItem({ id: 1, type: 'speed', x: 0, y: 1 })];
+
+		new AiController(store, player).movePlayer(true);
+
+		expect(player).toMatchObject({ x: 0, y: 1 });
+	});
+
+	it('plants and takes a different escape lane from the opponent in the same turn', () => {
+		const store = createStore();
+		store.grid = createEmptyGrid();
+		const player = createPlayer({ x: 2, y: 2 });
+		store.players = [player, createPlayer({ id: 2, x: 2, y: 1 })];
+
+		new AiController(store, player).movePlayer(true);
+
+		expect(store.bombs).toHaveLength(1);
+		expect(store.bombs[0]).toMatchObject({ x: 2, y: 2 });
+		expect(player).toMatchObject({ x: 2, y: 3 });
+	});
+
 	it('uses the player route preference to vary equal-length chase paths', () => {
 		const createChaseStore = (routePreference: 'horizontal-first' | 'vertical-first') => {
 			const store = createStore();
@@ -463,6 +551,21 @@ describe('Bomberman explosion handling', () => {
 		expect(store.bombs[0]).toMatchObject({ x: 3, y: 0, kickMoveCooldown: 2 });
 	});
 
+	it('predicts a kick up to the board edge or the first obstacle without moving the bomb', () => {
+		const store = createStore();
+		store.grid = createEmptyGrid();
+		const bomb = new Bomb(0, 1, 2, 3, 1);
+		store.bombs = [bomb];
+		store.grid[2][5] = createCell(1);
+		store.grid[1][3] = createCell(1);
+
+		expect(bomb.getKickLandingPosition(store, 'up')).toEqual({ x: 2, y: 0 });
+		expect(bomb.getKickLandingPosition(store, 'down')).toEqual({ x: 2, y: 4 });
+		expect(bomb.getKickLandingPosition(store, 'left')).toBeNull();
+		expect(bomb.canKick(store, 'left')).toBe(false);
+		expect(bomb).toMatchObject({ x: 2, y: 3 });
+	});
+
 	it('keeps the player blocked when a bomb cannot be kicked into the next cell', () => {
 		const store = createStore();
 		store.grid = createEmptyGrid();
@@ -624,6 +727,93 @@ describe('Bomberman explosion handling', () => {
 });
 
 describe('Bomberman SVG renderer', () => {
+	it('holds the player during pauses and hides them after the last death sprite', () => {
+		const store = createStore();
+		const player = createPlayer();
+		store.players = [player];
+		store.gameHistory = Array.from({ length: 11 }, (_, i) => ({
+			players: [{ ...player, x: i < 3 ? 0 : 1, alive: i < 4 }],
+			bombs: [],
+			explosions: [],
+			items: []
+		}));
+
+		const svg = Renderer.generateAnimatedSVG(store);
+		expect(svg).toContain('keyTimes="0;0.2;0.3;1" values="10 25;10 25;32 25;32 25"');
+		expect(svg).toContain('keyTimes="0;0.9;1" values="1;0;0"');
+		expect(svg).toContain('href="#bm-player-1-right-0"');
+		expect(svg).toContain('id="bm-player-1-death-4"');
+	});
+
+	it('shows reused bombs directly at their placement after a gap or a back-to-back handoff', () => {
+		const store = createStore();
+		const left = new Bomb(0, 1, 1, 1, 1);
+		const right = new Bomb(1, 2, 51, 5, 1);
+		const middle = new Bomb(2, 1, 26, 3, 1);
+		store.gameHistory = [null, left, left, null, right, right, middle, middle, null, null, null].map((bomb) => ({
+			players: [],
+			items: [],
+			explosions: [],
+			bombs: bomb ? [bomb] : []
+		}));
+
+		const svg = Renderer.generateAnimatedSVG(store);
+		const track = svg.match(/<g id="bomb-0"[\s\S]*?<\/g>/)?.[0] ?? '';
+
+		expect(track).toContain('transform="translate(0 -20)"');
+		expect(track).not.toContain('attributeName="display"');
+		expect(track).toContain('attributeName="transform" calcMode="discrete"');
+		expect(track).toContain('keyTimes="0;0.1;0.3;0.4;0.6;0.8;1" values="0 -20;32 47;0 -20;1132 135;582 91;0 -20;0 -20"');
+	});
+
+	it('reuses stationary bombs and explosion graphics until two effects overlap', () => {
+		const store = createStore();
+		store.gameHistory = Array.from({ length: 41 }, (_, frame) => ({
+			players: [],
+			items: [],
+			explosions: [],
+			bombs: frame % 8 < 4 ? [new Bomb(Math.floor(frame / 8), 1, Math.floor(frame / 8), 1, 1)] : []
+		}));
+		const blast = (frameIndex: number, x: number) => ({
+			...createExplosion({
+				x,
+				y: 1,
+				remainingFrames: 4,
+				affectedCells: [
+					{ x, y: 1 },
+					{ x: x + 1, y: 1 }
+				]
+			}),
+			frameIndex
+		});
+		store.explosionEvents = [blast(4, 0), blast(12, 1), blast(20, 2), blast(28, 3), blast(36, 4)];
+		const svg = Renderer.generateAnimatedSVG(store);
+		expect(svg.match(/<g id="bomb-/g)).toHaveLength(1);
+		expect(svg.match(/<symbol id="bm-explosion-shape-\d+-center"/g)).toHaveLength(1);
+		expect(svg).toContain('values="10 47;32 47;54 47;76 47;98 47;98 47"');
+		expect(svg).not.toContain('bm-player-');
+
+		store.gameHistory[0].bombs.push(new Bomb(6, 2, 7, 1, 1));
+		store.explosionEvents.push(blast(36, 7));
+		const simultaneous = Renderer.generateAnimatedSVG(store);
+		expect(simultaneous.match(/<g id="bomb-/g)).toHaveLength(2);
+		expect(simultaneous.match(/<symbol id="bm-explosion-shape-\d+-center"/g)).toHaveLength(2);
+	});
+
+	it('clears all contributions hit in a frame with one animation over a static empty grid', () => {
+		const store = createStore();
+		store.gameHistory = Array.from({ length: 5 }, () => ({ players: [], items: [], explosions: [], bombs: [] }));
+		const [empty, low, high] = GAME_THEMES.github.intensityColors;
+		store.initialColors = [[low, high, empty]];
+		store.cellEvents = [0, 1].map((y) => ({ frameIndex: 2, x: 0, y, color: empty }));
+
+		const svg = Renderer.generateAnimatedSVG(store);
+		expect(svg).toContain('<pattern id="bm-grid"');
+		expect(svg.match(/<animate /g)).toHaveLength(1);
+		expect(svg).toContain('keyTimes="0;0.5;1" values="inline;none;none"');
+		expect(svg).not.toContain('data:image');
+	});
+
 	it('renders static blast sprites without animated href cycles', () => {
 		const store = createStore();
 		store.grid = createEmptyGrid();
@@ -722,7 +912,7 @@ describe('Bomberman SVG renderer', () => {
 		expect(oldBombSvg).toContain('attributeName="x" calcMode="linear"');
 		expect(oldBombSvg).toContain('values="2;24;46;46"');
 		expect(oldBombSvg).not.toContain('46;2');
-		expect(oldBombSvg).not.toContain('<animateTransform attributeName="transform" type="translate"');
+		expect(oldBombSvg).not.toContain('<animateTransform');
 	});
 
 	it('smoothly interpolates rolling bomb movement across repeated position frames', () => {
@@ -764,7 +954,21 @@ describe('Bomberman SVG renderer', () => {
 		expect(bombSvg).toContain('attributeName="x" calcMode="linear"');
 		expect(bombSvg).toContain('keyTimes="0;0.5;1" values="2;24;46"');
 		expect(bombSvg).not.toContain('keyTimes="0;0.25;0.5;0.75;1"');
-		expect(bombSvg).not.toContain('<animateTransform attributeName="transform" type="translate"');
+		expect(bombSvg).not.toContain('<animateTransform');
+	});
+
+	it('holds a stationary bomb at its placement until the kick starts', () => {
+		const store = createStore();
+		store.gameHistory = Array.from({ length: 6 }, (_, index) => ({
+			players: [],
+			items: [],
+			explosions: [],
+			bombs: index < 3 ? [new Bomb(0, 1, 0, 0, 1)] : [new Bomb(0, 1, index === 5 ? 2 : 1, 0, 1, 3, false, 'right')]
+		}));
+
+		const svg = Renderer.generateAnimatedSVG(store);
+
+		expect(svg).toContain('keyTimes="0;0.4;0.6;1" values="2;2;24;46"');
 	});
 
 	it('starts newly kicked bomb animations at the kick source cell', () => {

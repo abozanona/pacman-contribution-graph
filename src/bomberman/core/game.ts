@@ -6,6 +6,7 @@ import { AiController } from './ai';
 import { Item } from '../entities/item';
 import { clearPlayerSpawnAreas, placePlayers } from '../entities/player';
 import { GameState } from './state';
+import { advanceHazards, updateExplosions } from './hazards';
 
 export class GameEngine {
 	constructor(private readonly store: BombermanStore) {}
@@ -48,46 +49,22 @@ export class GameEngine {
 	private update() {
 		this.store.frameCount++;
 
-		this.updateExplosions();
-		this.updateBombs();
+		advanceHazards(this.store);
 		this.killPlayersInActiveExplosions();
 
 		for (const player of this.store.players) {
 			if (!player.alive) continue;
 			const ai = new AiController(this.store, player);
 
-			if (player.canPlaceBomb(this.store) && ai.shouldPlaceBomb()) {
-				player.placeBomb(this.store);
-			}
-
 			const moveCount = player.nextMoveCount();
 			for (let moveIndex = 0; moveIndex < moveCount && player.alive; moveIndex++) {
-				ai.movePlayer();
+				ai.movePlayer(moveIndex === 0);
 				Item.collectVisibleAt(this.store, player);
 				this.killPlayersInActiveExplosions();
 			}
 		}
 
 		this.pushSnapshot();
-	}
-
-	private updateExplosions() {
-		for (const explosion of this.store.activeExplosions) {
-			explosion.tick();
-		}
-		this.store.activeExplosions = this.store.activeExplosions.filter((explosion) => explosion.remainingFrames > 0);
-	}
-
-	private updateBombs() {
-		for (const bomb of this.store.bombs) {
-			bomb.tick(this.store);
-		}
-
-		for (const bomb of [...this.store.bombs]) {
-			if (!bomb.exploded && bomb.timer <= 0) bomb.explode(this.store);
-		}
-
-		this.store.bombs = this.store.bombs.filter((bomb) => !bomb.exploded);
 	}
 
 	private killPlayersInActiveExplosions() {
@@ -108,7 +85,7 @@ export class GameEngine {
 		if (this.store.players.every((player) => player.alive)) return;
 
 		for (let frame = 1; frame < DEATH_ANIMATION_FRAMES; frame++) {
-			this.updateExplosions();
+			updateExplosions(this.store);
 			this.pushSnapshot();
 		}
 	}
