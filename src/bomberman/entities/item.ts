@@ -7,7 +7,7 @@ import {
 	SPEED_ITEM_BONUS
 } from '../core/constants';
 import { GameState } from '../core/state';
-import { GridPosition } from '../core/board';
+import { inBounds, samePosition } from '../core/board';
 
 export interface PowerUp {
 	applyTo(player: PlayerModel): void;
@@ -144,9 +144,8 @@ export class Item implements ItemModel {
 	}
 
 	private static findAt(store: BombermanStore, position: Position) {
-		const target = GridPosition.from(position);
-		if (!target.inBounds()) return undefined;
-		return store.items.find((item) => !item.collected && !item.destroyed && target.equals(item));
+		if (!inBounds(position)) return undefined;
+		return store.items.find((item) => !item.collected && !item.destroyed && samePosition(item, position));
 	}
 
 	constructor(

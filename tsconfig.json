@@ -11,5 +11,5 @@
 		"types": []
 	},
 	"include": ["src"],
-	"exclude": ["src/**/*.test.ts", "src/**/tests/**/*.ts"]
+	"exclude": ["src/bomberman/ai/train.ts", "src/**/*.test.ts", "src/**/tests/**/*.ts"]
 }

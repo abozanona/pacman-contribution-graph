@@ -1,6 +1,6 @@
 import type { BombermanConfig, BombermanStore } from '../types';
 
-export const storeTemplate: BombermanStore = {
+export const createStore = (config: Partial<BombermanConfig> = {}): BombermanStore => ({
 	frameCount: 0,
 	contributions: [],
 	grid: [],
@@ -16,5 +16,14 @@ export const storeTemplate: BombermanStore = {
 	initialColors: [],
 	cellEvents: [],
 	explosionEvents: [],
-	config: undefined as unknown as BombermanConfig
-};
+	config: {
+		platform: 'github',
+		username: '',
+		gameTheme: 'github',
+		githubSettings: { accessToken: '' },
+		svgCallback() {},
+		gameOverCallback() {},
+		pointsIncreasedCallback() {},
+		...config
+	}
+});

@@ -1,17 +1,27 @@
 import { Utils } from '../../shared/utils/utils';
 import { Renderer } from '../renderers/svg';
-import { BombermanStore } from '../types';
+import { BombermanStore, PlayerId } from '../types';
 import { DEATH_ANIMATION_FRAMES, MAX_FRAMES } from './constants';
 import { AiController } from './ai';
+import type { DuelWeights } from '../ai/duel';
 import { Item } from '../entities/item';
 import { clearPlayerSpawnAreas, placePlayers } from '../entities/player';
 import { GameState } from './state';
+import { advanceHazards, updateExplosions } from './hazards';
+
+export type Lineup = Record<PlayerId, DuelWeights | null>;
 
 export class GameEngine {
 	constructor(private readonly store: BombermanStore) {}
 
 	async start() {
-		this.resetState();
+		this.simulate();
+		this.appendDeathAnimationSnapshots();
+		this.finish();
+	}
+
+	simulate(lineup?: Lineup) {
+		GameState.from(this.store).reset();
 
 		this.store.grid = Utils.createGridFromData(this.store);
 		clearPlayerSpawnAreas(this.store);
@@ -20,12 +30,10 @@ export class GameEngine {
 		placePlayers(this.store);
 		this.pushSnapshot();
 
-		while (this.alivePlayerCount() > 1 && this.store.frameCount < MAX_FRAMES) {
-			this.update();
+		const bots = this.store.players.map((player) => new AiController(this.store, player, lineup?.[player.id]));
+		while (bots.every((bot) => bot.player.alive) && this.store.frameCount < MAX_FRAMES) {
+			this.update(bots);
 		}
-
-		this.appendDeathAnimationSnapshots();
-		this.finish();
 	}
 
 	stop() {
@@ -45,49 +53,25 @@ export class GameEngine {
 		});
 	}
 
-	private update() {
+	private update(bots: AiController[]) {
 		this.store.frameCount++;
 
-		this.updateExplosions();
-		this.updateBombs();
+		advanceHazards(this.store);
 		this.killPlayersInActiveExplosions();
 
-		for (const player of this.store.players) {
+		for (const ai of bots) {
+			const { player } = ai;
 			if (!player.alive) continue;
-			const ai = new AiController(this.store, player);
-
-			if (player.canPlaceBomb(this.store) && ai.shouldPlaceBomb()) {
-				player.placeBomb(this.store);
-			}
 
 			const moveCount = player.nextMoveCount();
 			for (let moveIndex = 0; moveIndex < moveCount && player.alive; moveIndex++) {
-				ai.movePlayer();
+				ai.movePlayer(moveIndex === 0);
 				Item.collectVisibleAt(this.store, player);
 				this.killPlayersInActiveExplosions();
 			}
 		}
 
 		this.pushSnapshot();
-	}
-
-	private updateExplosions() {
-		for (const explosion of this.store.activeExplosions) {
-			explosion.tick();
-		}
-		this.store.activeExplosions = this.store.activeExplosions.filter((explosion) => explosion.remainingFrames > 0);
-	}
-
-	private updateBombs() {
-		for (const bomb of this.store.bombs) {
-			bomb.tick(this.store);
-		}
-
-		for (const bomb of [...this.store.bombs]) {
-			if (!bomb.exploded && bomb.timer <= 0) bomb.explode(this.store);
-		}
-
-		this.store.bombs = this.store.bombs.filter((bomb) => !bomb.exploded);
 	}
 
 	private killPlayersInActiveExplosions() {
@@ -108,13 +92,9 @@ export class GameEngine {
 		if (this.store.players.every((player) => player.alive)) return;
 
 		for (let frame = 1; frame < DEATH_ANIMATION_FRAMES; frame++) {
-			this.updateExplosions();
+			updateExplosions(this.store);
 			this.pushSnapshot();
 		}
-	}
-
-	private resetState() {
-		GameState.from(this.store).reset();
 	}
 
 	private finish() {
@@ -130,10 +110,6 @@ export class GameEngine {
 		}
 
 		this.store.config.gameOverCallback();
-	}
-
-	private alivePlayerCount() {
-		return this.store.players.filter((player) => player.alive).length;
 	}
 }
 

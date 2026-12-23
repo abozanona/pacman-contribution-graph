@@ -2,7 +2,7 @@ import { AttackSide, BombModel, BombermanStore, Direction, PlayerId, PlayerModel
 import { BLAST_RANGE, BOMB_FUSE_FRAMES, BOMB_LIMIT, GRID_HEIGHT, GRID_WIDTH, PLAYER_SPEED_UNITS } from '../core/constants';
 import { Bomb } from './bomb';
 import { Explosion } from './explosion';
-import { DIRECTIONS, inBounds, isContributionCell, isEmptyCell } from '../core/board';
+import { getAdjacentPositions, inBounds, isContributionCell, isEmptyCell, samePosition } from '../core/board';
 import { GameState } from '../core/state';
 
 export const placePlayers = (store: BombermanStore) => {
@@ -155,13 +155,8 @@ export class Player implements PlayerModel {
 
 	kickBomb(store: BombermanStore, bomb: BombModel, direction: Direction) {
 		if (!this.canKickBombs) return false;
-		if (!this.isBombInKickDirection(bomb, direction)) return false;
+		if (!getAdjacentPositions(this).some((cell) => cell.direction === direction && samePosition(bomb, cell))) return false;
 		return bomb.kick(store, direction);
-	}
-
-	private isBombInKickDirection(bomb: BombModel, direction: Direction) {
-		const vector = DIRECTIONS.find((candidate) => candidate.direction === direction);
-		return Boolean(vector && bomb.x === this.x + vector.x && bomb.y === this.y + vector.y);
 	}
 
 	isInOwnFutureBlast(store: BombermanStore, position: Position): boolean {
